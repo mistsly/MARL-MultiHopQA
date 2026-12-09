@@ -1,0 +1,17 @@
+model_name_or_path: "Qwen/Qwen3-8B-Base"
+searxng:
+  base_url: "http://127.0.0.1:8080/search"
+  proxy: null
+  timeout_sec: 10
+  max_concurrency: 4
+  cache_db_path: "data/cache/searxng_cache.sqlite"
+retriever:
+  top_k: 3
+  max_obs_tokens: 350
+harness:
+  max_delegations: 4
+  max_searches_per_task: 2
+lora:
+  r: 32
+  alpha: 64
+  target_modules: ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
