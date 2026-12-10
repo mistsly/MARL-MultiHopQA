@@ -17,7 +17,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if __package__ in (None, ""):
     sys.path.insert(0, str(ROOT))
 
-from envs.harness import IM_END
+from envs.harness import EOS_TOKEN, IM_END
 from scripts.probe_baseline import load_config, load_tokenizer
 
 IGNORE_INDEX = -100
@@ -204,9 +204,15 @@ def run(args):
         raise RuntimeError("SFT requires a GPU with hardware bf16 support")
     set_seed(settings["seed"])
     tokenizer = load_tokenizer(config, mock=False)
-    im_end, = tokenizer.encode(IM_END, add_special_tokens=False)
-    examples = read_examples(args.data, args.role, config["vllm"]["max_model_len"], im_end)
-    pad = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else im_end
+    eos_ids = tokenizer.encode(EOS_TOKEN, add_special_tokens=False)
+    turn_stop = (
+        eos_ids[0]
+        if len(eos_ids) == 1 and hasattr(tokenizer, "decode")
+        and tokenizer.decode(eos_ids, skip_special_tokens=False) == EOS_TOKEN
+        else tokenizer.encode(IM_END, add_special_tokens=False)[0]
+    )
+    examples = read_examples(args.data, args.role, config["vllm"]["max_model_len"], turn_stop)
+    pad = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else turn_stop
     loader = DataLoader(examples, batch_size=settings["batch_size"], shuffle=True,
                         collate_fn=lambda rows: collate(rows, pad))
     if device.type == "cuda":

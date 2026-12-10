@@ -51,8 +51,8 @@ class VLLMPolicyBackend(BasePolicyBackend):
         from vllm import SamplingParams
         from vllm.sampling_params import RequestOutputKind
 
-        if stop_token_id != QWEN_STOP_IDS[0]:
-            raise ValueError(f"Expected Qwen3 ChatML stop ID {QWEN_STOP_IDS[0]}, got {stop_token_id}")
+        if stop_token_id not in QWEN_STOP_IDS:
+            raise ValueError(f"Expected Qwen3 stop ID in {QWEN_STOP_IDS}, got {stop_token_id}")
         max_tokens = min(self.max_new_tokens, self.max_model_len - len(input_ids))
         if max_tokens < 1:
             return Generation([], [], finish_reason="length")

@@ -13,6 +13,7 @@ from envs.retriever import BaseRetriever
 
 IM_START = "<|im_start|>"
 IM_END = "<|im_end|>"
+EOS_TOKEN = "<|endoftext|>"
 
 
 @dataclass
@@ -130,6 +131,13 @@ class ChatML:
         self.backend = backend
         self.few_shot = few_shot
         self.im_start, self.im_end = self._marker_id(IM_START), self._marker_id(IM_END)
+        self.turn_stop = self._resolve_turn_stop()
+
+    def _resolve_turn_stop(self):
+        ids = self._encode(EOS_TOKEN)
+        if len(ids) == 1 and self.tokenizer.decode(ids, skip_special_tokens=False) == EOS_TOKEN:
+            return ids[0]
+        return self.im_end
 
     def _encode(self, text):
         return self.tokenizer.encode(text, add_special_tokens=False)
@@ -166,27 +174,27 @@ class ChatML:
     def replay_assistant(self, trajectory, text):
         """Encode a recorded assistant action using the online ChatML framing."""
         self._assistant_prefix(trajectory)
-        ids = [*self._encode(text.replace("<|", "<\u200b|")), self.im_end]
+        ids = [*self._encode(text.replace("<|", "<\u200b|")), self.turn_stop]
         trajectory.append_generation(Generation(ids, [None] * len(ids)))
         trajectory.append_context(self._encode("\n"))
 
     async def act(self, trajectory, events, *, delegation_idx=None):
         self._assistant_prefix(trajectory)
         generation = await self.backend.generate(
-            trajectory.role, tuple(trajectory.input_ids), stop_token_id=self.im_end,
+            trajectory.role, tuple(trajectory.input_ids), stop_token_id=self.turn_stop,
         )
         ids = generation.token_ids
-        if self.im_end in ids[:-1] or len(ids) != len(generation.logprobs):
-            raise ValueError("Policy must return one logprob per sampled ID and stop at the first ChatML end")
+        if self.turn_stop in ids[:-1] or len(ids) != len(generation.logprobs):
+            raise ValueError("Policy must return one logprob per sampled ID and stop at the first turn stop")
         if ids:
             trajectory.append_generation(generation)
-        if not ids or ids[-1] != self.im_end:
-            # EOS, length caps and omitted stops still need the ChatML delimiter in context.
+        if not ids or ids[-1] != self.turn_stop:
+            # Length caps and omitted stops still need the turn delimiter in context.
             # Only tokens actually sampled by the policy carry a loss or logprob.
-            trajectory.append_context([self.im_end])
+            trajectory.append_context([self.turn_stop])
         trajectory.append_context(self._encode("\n"))
 
-        stop_ids = (self.im_end, generation.stop_token_id)
+        stop_ids = (self.turn_stop, self.im_end, generation.stop_token_id)
         text = self.tokenizer.decode(
             ids[:-1] if ids and ids[-1] in stop_ids else ids,
             skip_special_tokens=False, clean_up_tokenization_spaces=False,

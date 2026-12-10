@@ -156,15 +156,15 @@ def rebuild(chat, row, turns, *, sub=None):
         user = f"{IM_START}user\n{user_text}{IM_END}\n"
         prefix_ids = chat._encode(system + user + IM_START + "assistant\n")
         assistant_text = assistant.replace("<|", "<\u200b|")
-        assistant_ids = chat._encode(assistant_text) + [chat.im_end]
+        assistant_ids = chat._encode(assistant_text) + [chat.turn_stop]
         newline_ids = chat._encode("\n")
         expected_ids.extend(prefix_ids + assistant_ids + newline_ids)
         expected_mask.extend([0] * len(prefix_ids) + [1] * len(assistant_ids) + [0] * len(newline_ids))
 
     if trajectory.input_ids != expected_ids or trajectory.loss_mask != expected_mask:
         raise ValueError("Unexpected token boundaries or non-assistant loss positions")
-    if not all(trajectory.input_ids[end - 1] == chat.im_end for _, end in trajectory.turn_spans):
-        raise ValueError("Assistant turn is missing its supervised ChatML stop")
+    if not all(trajectory.input_ids[end - 1] == chat.turn_stop for _, end in trajectory.turn_spans):
+        raise ValueError("Assistant turn is missing its supervised turn stop")
     if sub is not None and row["question"] in chat.tokenizer.decode(trajectory.input_ids, skip_special_tokens=False):
         raise ValueError("Global question appears in replayed Searcher context")
     return {
