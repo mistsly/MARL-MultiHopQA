@@ -102,7 +102,7 @@ Agentic-RL/
 
 * **统一抽象**：所有检索后端继承 `BaseRetriever`，返回 `SearchResult(observation, raw_docs, cache_hit)`，通过配置切换，不耦合 Harness 与训练代码。
 * **主后端：`LocalWikiRetriever`（`wiki18_100w`）**：
-  * 语料存放于 `/dataset` 下共享路径（不进 Git），基于 CPU BM25 索引（默认 Top-3，每段 ~100 词），按本地 `Qwen3` Tokenizer 严格截断至不超过 `350 tokens`。
+  * 语料存放于 `/dataset` 下共享路径（不进 Git），基于 CPU BM25 索引（默认 Top-3，每段 ~100 词），按本地 `Qwen3` Tokenizer 严格截断至不超过 `512 tokens`（完整保留 3 段 100 词维基正文，避免段落尾部被截断）。
   * **确定性与零显存**：相同 Query 返回严格一致结果，延迟稳定在数十毫秒级，支持高并发 Group Rollout，不占用 GPU 显存。
   * **单子任务内 `[Doc ID]` 连续递增**：同一委派子任务内第 1 次搜索编号 `[Doc 1]..[Doc 3]`，第 2 次搜索延续编号 `[Doc 4]..[Doc 6]`，确保 Searcher 在 `<report>` 中的引用编号在 Phase 4 `R1` 核验时绝对无歧义。
   * **召回审计驱动升级**：先落地纯 CPU BM25 并实测 20–50 题实体召回率；仅当纯 BM25 召回不足成为显著瓶颈时，再叠加轻量 CPU Reranker（BM25 Top-30 → Top-3）。

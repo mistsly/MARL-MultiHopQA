@@ -118,7 +118,7 @@ class SearXNGRetriever(_RankedRetriever):
     def __init__(
         self, *, base_url="http://127.0.0.1:8080/search", proxy=None,
         timeout_sec=10, max_concurrency=4, cache_db_path="data/cache/searxng_cache.sqlite",
-        top_k=3, max_obs_tokens=350, tokenizer=None, max_attempts=3, transport=None,
+        top_k=3, max_obs_tokens=512, tokenizer=None, max_attempts=3, transport=None,
     ):
         super().__init__(top_k=top_k, max_obs_tokens=max_obs_tokens, tokenizer=tokenizer)
         if min(timeout_sec, max_concurrency, max_attempts) <= 0:
@@ -237,7 +237,7 @@ class SearXNGRetriever(_RankedRetriever):
 class LocalWikiRetriever(_RankedRetriever):
     """Read a disk Tantivy index. Each worker obtains its own searcher snapshot."""
 
-    def __init__(self, *, index_path=WIKI_INDEX_PATH, top_k=3, max_obs_tokens=350, tokenizer=None):
+    def __init__(self, *, index_path=WIKI_INDEX_PATH, top_k=3, max_obs_tokens=512, tokenizer=None):
         import tantivy
 
         super().__init__(top_k=top_k, max_obs_tokens=max_obs_tokens, tokenizer=tokenizer)
