@@ -6,3 +6,5 @@ __pycache__/
 /data/cache/*
 !/data/*/.gitkeep
 /ccfa-workfiles/
+
+/outputs/

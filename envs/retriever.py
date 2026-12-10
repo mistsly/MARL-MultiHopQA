@@ -3,19 +3,30 @@
 from abc import ABC, abstractmethod
 import asyncio
 from contextlib import closing
+from dataclasses import dataclass, field
 import json
 from pathlib import Path
 import re
 import sqlite3
 import warnings
+from weakref import WeakValueDictionary
 
 import httpx
+
+
+@dataclass
+class SearchResult:
+    observation: str
+    raw_docs: list[dict] = field(default_factory=list)
 
 
 class BaseRetriever(ABC):
     @abstractmethod
     async def search(self, query: str) -> str:
         """Return the observation for a single search."""
+
+    async def search_with_docs(self, query: str) -> SearchResult:
+        return SearchResult(await self.search(query))
 
 
 class SearXNGRetriever(BaseRetriever):
@@ -36,6 +47,7 @@ class SearXNGRetriever(BaseRetriever):
         self.max_attempts = max_attempts
         self._transport = transport
         self._semaphore = asyncio.Semaphore(max_concurrency)
+        self._query_locks = WeakValueDictionary()
         if tokenizer is None:
             warnings.warn("No local tokenizer: using a whitespace approximation for observations.",
                           RuntimeWarning, stacklevel=2)
@@ -132,15 +144,23 @@ class SearXNGRetriever(BaseRetriever):
         return "\n\n".join(docs) if docs else "[No search results]"
 
     async def search(self, query: str) -> str:
+        return (await self.search_with_docs(query)).observation
+
+    async def search_with_docs(self, query: str) -> SearchResult:
         query_norm = " ".join(query.lower().split())
         if not query_norm:
-            return self.truncate("[Search Error: empty query]")
+            return SearchResult(self.truncate("[Search Error: empty query]"))
         try:
             results = await asyncio.to_thread(self._get, query_norm)
             if results is None:
-                results = await self._fetch(" ".join(query.split()))
-                results = await asyncio.to_thread(self._put, query_norm, query, results)
-            return self.truncate(self._format(results))
+                lock = self._query_locks.setdefault(query_norm, asyncio.Lock())
+                async with lock:
+                    results = await asyncio.to_thread(self._get, query_norm)
+                    if results is None:
+                        results = await self._fetch(" ".join(query.split()))
+                        results = await asyncio.to_thread(self._put, query_norm, query, results)
+            raw_docs = results[:self.top_k]
+            return SearchResult(self.truncate(self._format(raw_docs)), raw_docs)
         except (httpx.HTTPError, TimeoutError, ValueError, sqlite3.Error) as exc:
             detail = str(exc) or type(exc).__name__
-            return self.truncate(f"[Search Error: {detail}]")
+            return SearchResult(self.truncate(f"[Search Error: {detail}]"))

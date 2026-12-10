@@ -1,4 +1,4 @@
-model_name_or_path: "Qwen/Qwen3-8B-Base"
+model_name_or_path: "/dataset/yanluo/Qwen3-8B-base"
 searxng:
   base_url: "http://127.0.0.1:8080/search"
   proxy: null
@@ -11,7 +11,14 @@ retriever:
 harness:
   max_delegations: 4
   max_searches_per_task: 2
+  max_searches: 6
 lora:
   r: 32
   alpha: 64
   target_modules: ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
+vllm:
+  max_model_len: 6144
+  gpu_memory_utilization: 0.85
+  max_num_seqs: 32
+  max_new_tokens: 256
+  enforce_eager: true

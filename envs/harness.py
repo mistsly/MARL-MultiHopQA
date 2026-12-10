@@ -5,7 +5,7 @@ from collections import deque
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 
-from envs.protocol import ProtocolError, SYSTEM_PROMPTS, parse_action
+from envs.protocol import FEW_SHOT_MESSAGES, ProtocolError, SYSTEM_PROMPTS, parse_action
 from envs.retriever import BaseRetriever
 
 IM_START = "<|im_start|>"
@@ -19,6 +19,10 @@ class AgentTrajectory:
     loss_mask: list[int] = field(default_factory=list)
     logprobs: list[float | None] = field(default_factory=list)
     turn_spans: list[tuple[int, int]] = field(default_factory=list)
+
+    @property
+    def total_gen_tokens(self):
+        return sum(end - start for start, end in self.turn_spans)
 
     def append_context(self, ids: Sequence[int]) -> None:
         self.input_ids.extend(ids)
@@ -41,12 +45,22 @@ class EpisodeResult:
     num_delegations: int
     num_searches: int
     search_queries: list[str]
+    raw_docs: list[dict] = field(default_factory=list)
+    reports: list[str] = field(default_factory=list)
+    events: list[dict] = field(default_factory=list)
+    protocol_error_code: str | None = None
+
+    @property
+    def total_gen_tokens(self):
+        return sum(trajectory.total_gen_tokens for trajectory in self.trajectories.values())
 
 
 @dataclass(frozen=True)
 class Generation:
     token_ids: Sequence[int]
     logprobs: Sequence[float]
+    finish_reason: str | None = None
+    stop_token_id: int | None = None
 
 
 class BasePolicyBackend(ABC):
@@ -54,7 +68,7 @@ class BasePolicyBackend(ABC):
     async def generate(
         self, role: str, input_ids: Sequence[int], *, stop_token_id: int,
     ) -> Generation:
-        """Use the role's policy and return sampled IDs through the stop token and their logprobs."""
+        """Return the sampled IDs and corresponding logprobs, including any sampled stop ID."""
 
 
 class MockPolicyBackend(BasePolicyBackend):
@@ -73,18 +87,11 @@ class MockPolicyBackend(BasePolicyBackend):
         return Generation(ids, [0.0] * len(ids))
 
 
-class TwoAgentHarness:
-    def __init__(
-        self, tokenizer, backend: BasePolicyBackend, retriever: BaseRetriever, *,
-        max_delegations: int = 4, max_searches_per_task: int = 2,
-    ):
-        if min(max_delegations, max_searches_per_task) < 0:
-            raise ValueError("Episode budgets must be nonnegative")
+class ChatML:
+    def __init__(self, tokenizer, backend, *, few_shot=False):
         self.tokenizer = tokenizer
         self.backend = backend
-        self.retriever = retriever
-        self.max_delegations = max_delegations
-        self.max_searches_per_task = max_searches_per_task
+        self.few_shot = few_shot
         self.im_start, self.im_end = self._marker_id(IM_START), self._marker_id(IM_END)
 
     def _encode(self, text):
@@ -104,57 +111,103 @@ class TwoAgentHarness:
             self.im_end, *self._encode("\n"),
         ])
 
-    async def _act(self, trajectory):
+    def start(self, role, system_prompt, question):
+        trajectory = AgentTrajectory(role)
+        self._message(trajectory, "system", system_prompt)
+        if self.few_shot:
+            for speaker, text in FEW_SHOT_MESSAGES[role]:
+                self._message(trajectory, speaker, text)
+        self._message(trajectory, "user", f"Question: {question}")
+        return trajectory
+
+    def user_message(self, trajectory, content):
+        self._message(trajectory, "user", content)
+
+    async def act(self, trajectory, events):
         trajectory.append_context([self.im_start, *self._encode("assistant\n")])
         generation = await self.backend.generate(
             trajectory.role, tuple(trajectory.input_ids), stop_token_id=self.im_end,
         )
         ids = generation.token_ids
-        if (not ids or ids[-1] != self.im_end or self.im_end in ids[:-1]
-                or len(ids) != len(generation.logprobs)):
-            raise ValueError("Policy must return one final ChatML stop ID and one logprob per token")
-        trajectory.append_generation(generation)
+        if self.im_end in ids[:-1] or len(ids) != len(generation.logprobs):
+            raise ValueError("Policy must return one logprob per sampled ID and stop at the first ChatML end")
+        if ids:
+            trajectory.append_generation(generation)
+        if not ids or ids[-1] != self.im_end:
+            # EOS, length caps and omitted stops still need the ChatML delimiter in context.
+            # Only tokens actually sampled by the policy carry a loss or logprob.
+            trajectory.append_context([self.im_end])
         trajectory.append_context(self._encode("\n"))
+
+        stop_ids = (self.im_end, generation.stop_token_id)
         text = self.tokenizer.decode(
-            ids[:-1], skip_special_tokens=False, clean_up_tokenization_spaces=False,
+            ids[:-1] if ids and ids[-1] in stop_ids else ids,
+            skip_special_tokens=False, clean_up_tokenization_spaces=False,
         )
+        events.append({"role": trajectory.role, "output": text,
+                       "finish_reason": generation.finish_reason,
+                       "stop_token_id": ids[-1] if ids and ids[-1] in stop_ids else generation.stop_token_id,
+                       "generated_tokens": len(ids)})
+        if generation.finish_reason == "length":
+            raise ProtocolError("generation_length", "Generation reached its token limit")
         return parse_action(trajectory.role, text)
 
-    async def run_episode(self, question: str) -> EpisodeResult:
-        trajectories = {role: AgentTrajectory(role) for role in SYSTEM_PROMPTS}
-        for role, trajectory in trajectories.items():
-            self._message(trajectory, "system", SYSTEM_PROMPTS[role])
-            self._message(trajectory, "user", f"Question: {question}")
 
-        coordinator = trajectories["coordinator"]
-        searcher = trajectories["searcher"]
-        queries = []
-        delegations = 0
+class TwoAgentHarness:
+    def __init__(
+        self, tokenizer, backend: BasePolicyBackend, retriever: BaseRetriever, *,
+        max_delegations: int = 4, max_searches_per_task: int = 2,
+        max_searches: int | None = None, few_shot: bool = False,
+    ):
+        if max_searches is None:
+            max_searches = max_delegations * max_searches_per_task
+        if min(max_delegations, max_searches_per_task, max_searches) < 0:
+            raise ValueError("Episode budgets must be nonnegative")
+        self.retriever = retriever
+        self.max_delegations = max_delegations
+        self.max_searches_per_task = max_searches_per_task
+        self.max_searches = max_searches
+        self.chat = ChatML(tokenizer, backend, few_shot=few_shot)
+        self.im_end = self.chat.im_end
+
+    async def run_episode(self, question: str) -> EpisodeResult:
+        trajectories = {role: self.chat.start(role, prompt, question)
+                        for role, prompt in SYSTEM_PROMPTS.items()}
+        coordinator, searcher = trajectories["coordinator"], trajectories["searcher"]
+        result = EpisodeResult(trajectories, None, "", 0, 0, [])
 
         def finish(reason, answer=None):
-            return EpisodeResult(trajectories, answer, reason, delegations, len(queries), queries)
+            result.termination_reason = reason
+            result.final_answer = answer
+            return result
 
         try:
             while True:
-                decision = await self._act(coordinator)
+                decision = await self.chat.act(coordinator, result.events)
                 if decision.tag == "answer":
                     return finish("answered", decision.content)
-                if delegations >= self.max_delegations:
+                if result.num_delegations >= self.max_delegations:
                     return finish("delegation_limit")
-                delegations += 1
-                self._message(searcher, "user", f"Coordinator delegation: {decision.content}")
+                result.num_delegations += 1
+                self.chat.user_message(searcher, f"Coordinator delegation: {decision.content}")
 
                 searches = 0
                 while True:
-                    action = await self._act(searcher)
+                    action = await self.chat.act(searcher, result.events)
                     if action.tag == "report":
-                        self._message(coordinator, "user", f"Searcher report: {action.content}")
+                        result.reports.append(action.content)
+                        self.chat.user_message(coordinator, f"Searcher report: {action.content}")
                         break
-                    if searches >= self.max_searches_per_task:
+                    if searches >= self.max_searches_per_task or result.num_searches >= self.max_searches:
                         return finish("search_limit")
                     searches += 1
-                    queries.append(action.content)
-                    observation = await self.retriever.search(action.content)
-                    self._message(searcher, "user", f"Search observation:\n{observation}")
-        except ProtocolError:
+                    result.num_searches += 1
+                    result.search_queries.append(action.content)
+                    retrieved = await self.retriever.search_with_docs(action.content)
+                    result.raw_docs.extend(retrieved.raw_docs)
+                    result.events.append({"query": action.content, "observation": retrieved.observation,
+                                          "raw_docs": retrieved.raw_docs})
+                    self.chat.user_message(searcher, f"Search observation:\n{retrieved.observation}")
+        except ProtocolError as exc:
+            result.protocol_error_code = exc.code
             return finish("protocol_error")
