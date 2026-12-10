@@ -230,11 +230,33 @@ def markdown(title, columns, rows):
                                for x in row) + " |", flush=True)
 
 
+def adapter_requests(paths):
+    if not paths:
+        return {}
+    from vllm.lora.request import LoRARequest
+
+    requests = {}
+    for adapter_id, (role, path) in enumerate(paths.items(), 1):
+        path = path.resolve()
+        if not (path / "adapter_config.json").is_file() or not any(
+            (path / name).is_file() for name in ("adapter_model.safetensors", "adapter_model.bin")
+        ):
+            raise ValueError(f"Missing PEFT adapter files for {role}: {path}")
+        requests[role] = LoRARequest(role, adapter_id, str(path))
+    return requests
+
+
 async def run_probes(args):
     config = load_config(args.config)
     with args.split.open(encoding="utf-8") as source:
         questions = balanced_sample([json.loads(line) for line in source if line.strip()], args.limit, args.seed)
     mock = args.mode == "mock"
+    paths = {role: path for role, path in (
+        ("coordinator", args.coord_lora), ("searcher", args.search_lora)
+    ) if path is not None}
+    if mock and paths:
+        raise ValueError("Role adapters require a real vLLM probe")
+    lora = adapter_requests(paths)
     directory = args.output_dir or ROOT / "outputs/phase2_probes"
     if mock and args.output_dir is None:
         directory /= "mock"
@@ -247,7 +269,8 @@ async def run_probes(args):
         "sampling": {"temperature": 0.0, "top_p": 1.0},
         "harness": config["harness"],
         "retriever": {**config["retriever"], **({"backend": "mock_searxng"} if mock else {})},
-        "vllm": config["vllm"], "few_shot": 2,
+        "vllm": config["vllm"], "few_shot": 2 if args.few_shot else 0,
+        "lora_adapters": {role: request.lora_path for role, request in lora.items()},
         "sample_ids": list(by_id),
     }
     harness_settings = config["harness"]
@@ -266,7 +289,7 @@ async def run_probes(args):
             }
         retriever = build_retriever(retrieval_config, tokenizer)
         if not mock:
-            root_backend = VLLMPolicyBackend.from_config(config, seed=args.seed)
+            root_backend = VLLMPolicyBackend.from_config(config, seed=args.seed, lora_requests=lora)
 
         async def evaluate(row, arm, trial=None):
             seed_material = f"{args.seed}/{arm}/{row['id']}/{trial}".encode("utf-8")
@@ -279,10 +302,10 @@ async def run_probes(args):
             async with limit:
                 if arm == "G1":
                     harness = SingleAgentHarness(
-                        tokenizer, backend, retriever, max_searches=shared_budget, few_shot=True,
+                        tokenizer, backend, retriever, max_searches=shared_budget, few_shot=args.few_shot,
                     )
                 else:
-                    harness = TwoAgentHarness(tokenizer, backend, retriever, few_shot=True, **harness_settings)
+                    harness = TwoAgentHarness(tokenizer, backend, retriever, few_shot=args.few_shot, **harness_settings)
                 result = await harness.run_episode(row["question"])
             aliases = row["answer_aliases"]
             return {**row, "seed": seed, "result": result,
@@ -349,4 +372,7 @@ if __name__ == "__main__":
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--mode", choices=("mock", "probe1_2", "probe4", "all"), default="all")
     parser.add_argument("--output-dir", type=Path)
+    parser.add_argument("--coord-lora", type=Path)
+    parser.add_argument("--search-lora", type=Path)
+    parser.add_argument("--few-shot", action=argparse.BooleanOptionalAction, default=True)
     asyncio.run(run_probes(parser.parse_args()))

@@ -160,8 +160,18 @@ class ChatML:
     def user_message(self, trajectory, content):
         self._message(trajectory, "user", content)
 
-    async def act(self, trajectory, events, *, delegation_idx=None):
+    def _assistant_prefix(self, trajectory):
         trajectory.append_context([self.im_start, *self._encode("assistant\n")])
+
+    def replay_assistant(self, trajectory, text):
+        """Encode a recorded assistant action using the online ChatML framing."""
+        self._assistant_prefix(trajectory)
+        ids = [*self._encode(text.replace("<|", "<\u200b|")), self.im_end]
+        trajectory.append_generation(Generation(ids, [None] * len(ids)))
+        trajectory.append_context(self._encode("\n"))
+
+    async def act(self, trajectory, events, *, delegation_idx=None):
+        self._assistant_prefix(trajectory)
         generation = await self.backend.generate(
             trajectory.role, tuple(trajectory.input_ids), stop_token_id=self.im_end,
         )

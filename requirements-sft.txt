@@ -1,0 +1,4 @@
+# Install in the existing driver-compatible MARL PyTorch environment.
+-r requirements.txt
+peft>=0.17,<0.19
+liger-kernel>=0.7,<0.8
