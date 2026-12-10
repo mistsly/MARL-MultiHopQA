@@ -22,7 +22,7 @@ if __package__ in (None, ""):
 from envs.harness import MockPolicyBackend, TwoAgentHarness
 from envs.retriever import SearXNGRetriever
 from envs.single_agent import SingleAgentHarness
-from rewards.metrics import compute_em, compute_token_f1, normalize_answer
+from rewards.metrics import compute_em, compute_token_f1, has_alias
 from scripts.prepare_data import write_jsonl
 from train.rollout_engine import VLLMPolicyBackend
 
@@ -109,12 +109,6 @@ def comparison_report(g1, g2):
         }
         for label, rows in (("G1", g1), ("G2", g2))
     }
-
-
-def has_alias(texts, aliases):
-    references = [normalize_answer(alias) for alias in aliases]
-    sentences = [f" {normalize_answer(text)} " for text in texts]
-    return any(f" {ref} " in sentence for ref in references if ref for sentence in sentences)
 
 
 def audit_report(rows):

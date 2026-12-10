@@ -8,3 +8,8 @@ __pycache__/
 /ccfa-workfiles/
 
 /outputs/
+
+.env
+.env.*
+API-DUT.[Jj][Ss][Oo][Nn]
+API-DUT.[Tt][Xx][Tt]

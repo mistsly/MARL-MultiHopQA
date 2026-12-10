@@ -39,3 +39,10 @@ def compute_token_f1(pred, aliases) -> float:
 def compute_answer_score(pred, aliases) -> float:
     aliases = tuple(aliases)
     return 0.7 * compute_token_f1(pred, aliases) + 0.3 * compute_em(pred, aliases)
+
+
+def has_alias(texts, aliases):
+    """Check whether a nonempty normalized alias occurs as contiguous whole tokens."""
+    references = [normalize_answer(alias) for alias in aliases]
+    sentences = [f" {normalize_answer(text)} " for text in texts]
+    return any(f" {ref} " in sentence for ref in references if ref for sentence in sentences)

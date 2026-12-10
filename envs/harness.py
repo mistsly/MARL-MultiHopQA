@@ -58,9 +58,14 @@ class EpisodeResult:
 @dataclass(frozen=True)
 class Generation:
     token_ids: Sequence[int]
-    logprobs: Sequence[float]
+    logprobs: Sequence[float | None]
     finish_reason: str | None = None
     stop_token_id: int | None = None
+    diagnostics: dict | None = None
+
+
+class PolicyBackendError(RuntimeError):
+    """A policy request failed and its diagnostics were recorded."""
 
 
 class BasePolicyBackend(ABC):
@@ -144,26 +149,34 @@ class ChatML:
             ids[:-1] if ids and ids[-1] in stop_ids else ids,
             skip_special_tokens=False, clean_up_tokenization_spaces=False,
         )
-        events.append({"role": trajectory.role, "output": text,
-                       "finish_reason": generation.finish_reason,
-                       "stop_token_id": ids[-1] if ids and ids[-1] in stop_ids else generation.stop_token_id,
-                       "generated_tokens": len(ids)})
+        event = {"role": trajectory.role, "output": text,
+                 "finish_reason": generation.finish_reason,
+                 "stop_token_id": ids[-1] if ids and ids[-1] in stop_ids else generation.stop_token_id,
+                 "generated_tokens": len(ids), "parsed_action": None}
+        if generation.diagnostics is not None:
+            event["gateway"] = generation.diagnostics
+        events.append(event)
+        if generation.finish_reason == "backend_error":
+            raise PolicyBackendError("Policy request failed")
         if generation.finish_reason == "length":
             raise ProtocolError("generation_length", "Generation reached its token limit")
-        return parse_action(trajectory.role, text)
+        action = parse_action(trajectory.role, text)
+        event["parsed_action"] = {"tag": action.tag, "content": action.content}
+        return action
 
 
 class TwoAgentHarness:
     def __init__(
         self, tokenizer, backend: BasePolicyBackend, retriever: BaseRetriever, *,
         max_delegations: int = 4, max_searches_per_task: int = 2,
-        max_searches: int | None = None, few_shot: bool = False,
+        max_searches: int | None = None, few_shot: bool = False, system_prompts=None,
     ):
         if max_searches is None:
             max_searches = max_delegations * max_searches_per_task
         if min(max_delegations, max_searches_per_task, max_searches) < 0:
             raise ValueError("Episode budgets must be nonnegative")
         self.retriever = retriever
+        self.system_prompts = SYSTEM_PROMPTS if system_prompts is None else system_prompts
         self.max_delegations = max_delegations
         self.max_searches_per_task = max_searches_per_task
         self.max_searches = max_searches
@@ -172,7 +185,7 @@ class TwoAgentHarness:
 
     async def run_episode(self, question: str) -> EpisodeResult:
         trajectories = {role: self.chat.start(role, prompt, question)
-                        for role, prompt in SYSTEM_PROMPTS.items()}
+                        for role, prompt in self.system_prompts.items()}
         coordinator, searcher = trajectories["coordinator"], trajectories["searcher"]
         result = EpisodeResult(trajectories, None, "", 0, 0, [])
 
@@ -206,8 +219,10 @@ class TwoAgentHarness:
                     retrieved = await self.retriever.search_with_docs(action.content)
                     result.raw_docs.extend(retrieved.raw_docs)
                     result.events.append({"query": action.content, "observation": retrieved.observation,
-                                          "raw_docs": retrieved.raw_docs})
+                                          "raw_docs": retrieved.raw_docs, "cache_hit": retrieved.cache_hit})
                     self.chat.user_message(searcher, f"Search observation:\n{retrieved.observation}")
+        except PolicyBackendError:
+            return finish("backend_error")
         except ProtocolError as exc:
             result.protocol_error_code = exc.code
             return finish("protocol_error")

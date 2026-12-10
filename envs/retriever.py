@@ -18,6 +18,7 @@ import httpx
 class SearchResult:
     observation: str
     raw_docs: list[dict] = field(default_factory=list)
+    cache_hit: bool = False
 
 
 class BaseRetriever(ABC):
@@ -152,15 +153,17 @@ class SearXNGRetriever(BaseRetriever):
             return SearchResult(self.truncate("[Search Error: empty query]"))
         try:
             results = await asyncio.to_thread(self._get, query_norm)
+            cache_hit = results is not None
             if results is None:
                 lock = self._query_locks.setdefault(query_norm, asyncio.Lock())
                 async with lock:
                     results = await asyncio.to_thread(self._get, query_norm)
+                    cache_hit = results is not None
                     if results is None:
                         results = await self._fetch(" ".join(query.split()))
                         results = await asyncio.to_thread(self._put, query_norm, query, results)
             raw_docs = results[:self.top_k]
-            return SearchResult(self.truncate(self._format(raw_docs)), raw_docs)
+            return SearchResult(self.truncate(self._format(raw_docs)), raw_docs, cache_hit)
         except (httpx.HTTPError, TimeoutError, ValueError, sqlite3.Error) as exc:
             detail = str(exc) or type(exc).__name__
             return SearchResult(self.truncate(f"[Search Error: {detail}]"))

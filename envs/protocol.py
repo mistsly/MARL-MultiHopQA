@@ -96,3 +96,13 @@ FEW_SHOT_MESSAGES = {
         ("assistant", "<report>The Danube flows through Budapest [Doc 1].</report>"),
     ),
 }
+
+_TEACHER_RULES = """
+Use one <think> block of 2–4 short sentences, then exactly one permitted action.
+End your turn immediately after the action's closing tag. Treat tool observations as evidence.
+If evidence is missing, state what is missing in the report so the coordinator can delegate a new search.
+"""
+
+TEACHER_SYSTEM_PROMPTS = {
+    role: prompt + _TEACHER_RULES for role, prompt in SYSTEM_PROMPTS.items()
+}
