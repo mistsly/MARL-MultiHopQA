@@ -1,9 +1,12 @@
 import asyncio
 import json
+from datetime import datetime, timedelta, timezone
+from email.utils import format_datetime
 
 import httpx
 import pytest
 
+from envs import openai_backend
 from envs.harness import ChatML, IM_END
 from envs.openai_backend import GatewayError, OpenAICompatiblePolicyBackend
 from envs.teacher_config import TeacherConfig, load_teacher_config
@@ -36,7 +39,7 @@ def test_response_diagnostics_and_chatml_mask(reasoning_field):
     async def run():
         async with OpenAICompatiblePolicyBackend(CONFIG, TOKENIZER, transport=httpx.MockTransport(handler)) as api:
             chat = ChatML(TOKENIZER, api)
-            trajectory = chat.start("coordinator", "Role prompt", "Which city?")
+            trajectory = chat.start("coordinator", "Role prompt", "Question: Which city?")
             events = []
             action = await chat.act(trajectory, events)
             assert action.content == "Tokyo"
@@ -123,13 +126,13 @@ def test_settings_read_json_dynamically_and_keep_key_out_of_repr(monkeypatch, tm
     assert config.api_key == "from-file"
     assert config.model == "Qwen3-235B-A22B"
     assert config.endpoint == "https://teacher.invalid/v1/chat/completions"
-    assert config.concurrency == 4 and "from-file" not in repr(config)
+    assert config.concurrency == CONFIG.concurrency == 2 and "from-file" not in repr(config)
 
     doc["API-key"] = "rotated-key"
     path.write_text(json.dumps(doc), encoding="utf-8")
-    config = load_teacher_config(path, model="OtherModel", concurrency=2)
+    config = load_teacher_config(path, model="OtherModel", concurrency=3)
     assert config.api_key == "rotated-key"
-    assert (config.model, config.concurrency) == ("OtherModel", 2)
+    assert (config.model, config.concurrency) == ("OtherModel", 3)
 
 
 def test_settings_reject_endpoint_on_another_origin(tmp_path):
@@ -158,3 +161,68 @@ def test_local_truncation_keeps_raw_text_and_response_stop():
             assert result.diagnostics["local_context_limit"]
             assert result.token_ids[-1] == TOKENIZER.specials[IM_END]
     asyncio.run(run())
+
+
+
+def test_retry_after_handles_delta_seconds_dates_and_invalid_values():
+    assert openai_backend.retry_after_seconds("7") == 7
+    assert openai_backend.retry_after_seconds("-5") == 0
+    assert openai_backend.retry_after_seconds("invalid") == 0
+    now = datetime.now(timezone.utc)
+    assert 26 < openai_backend.retry_after_seconds(format_datetime(now + timedelta(seconds=30))) <= 30
+    assert openai_backend.retry_after_seconds(format_datetime(now - timedelta(seconds=30))) == 0
+
+
+def test_429_retries_six_times_with_retry_after_and_jitter(monkeypatch):
+    clock = [0.]
+    sleeps = []
+    request_times = []
+
+    async def advance(seconds):
+        sleeps.append(seconds)
+        clock[0] += seconds
+
+    def handler(request):
+        request_times.append(clock[0])
+        attempt = len(request_times)
+        if attempt < 6:
+            return httpx.Response(429, headers={"Retry-After": "7"} if attempt == 1 else {})
+        return reply()
+
+    monkeypatch.setattr(openai_backend, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(openai_backend, "uniform", lambda low, high: high / 2)
+    monkeypatch.setattr(openai_backend.asyncio, "sleep", advance)
+
+    async def run():
+        async with OpenAICompatiblePolicyBackend(CONFIG, TOKENIZER,
+                                                 transport=httpx.MockTransport(handler)) as api:
+            result = await api.complete([])
+            assert result["attempts"] == 6 and result["rate_limit_responses"] == 5
+    asyncio.run(run())
+    assert sleeps == [7, 4.5, 9, 18, 30]
+    assert request_times == [0, 7, 11.5, 20.5, 38.5, 68.5]
+
+
+def test_next_request_honors_shared_cooldown_after_exhausted_429(monkeypatch):
+    clock = [10.]
+    hits = []
+
+    async def advance(seconds):
+        clock[0] += seconds
+
+    def handler(request):
+        hits.append(clock[0])
+        return httpx.Response(429, headers={"Retry-After": "12"}) if len(hits) == 1 else reply()
+
+    monkeypatch.setattr(openai_backend, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(openai_backend.asyncio, "sleep", advance)
+
+    async def run():
+        async with OpenAICompatiblePolicyBackend(CONFIG, TOKENIZER, max_attempts=1,
+                                                 transport=httpx.MockTransport(handler)) as api:
+            with pytest.raises(GatewayError, match="HTTP 429") as error:
+                await api.complete([])
+            assert error.value.diagnostics["attempts"] == 1
+            assert (await api.complete([]))["http_status"] == 200
+    asyncio.run(run())
+    assert hits == [10, 22]

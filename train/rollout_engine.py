@@ -10,7 +10,7 @@ QWEN_STOP_IDS = (151645, 151643)
 
 class VLLMPolicyBackend(BasePolicyBackend):
     def __init__(
-        self, engine, *, max_model_len=6144, max_new_tokens=256,
+        self, engine, *, max_model_len=6144, max_new_tokens=384,
         temperature=0.0, top_p=1.0, seed=42, lora_requests=None,
     ):
         self.engine = engine

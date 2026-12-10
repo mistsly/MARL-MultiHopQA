@@ -38,7 +38,7 @@ def test_omitted_stop_is_only_chatml_context():
             return align_completion(completion(ids, 151645, ids))
 
     chat = ChatML(tokenizer, OmittedStopBackend())
-    trajectory = chat.start("coordinator", SYSTEM_PROMPTS["coordinator"], "Which city?")
+    trajectory = chat.start("coordinator", SYSTEM_PROMPTS["coordinator"], "Question: Which city?")
     action = asyncio.run(chat.act(trajectory, []))
     assert action.content == "Tokyo"
     start, end = trajectory.turn_spans[0]

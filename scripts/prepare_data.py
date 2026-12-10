@@ -1,7 +1,7 @@
 """Prepare reproducible, answer-entity-disjoint MuSiQue-Ans splits."""
 
 import argparse
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, deque
 from itertools import combinations
 import json
 from pathlib import Path
@@ -20,6 +20,9 @@ MUSIQUE = "dgslibisey/MuSiQue"
 MUSIQUE_REVISION = "c8f4f8c9465fb69d31a8eae894c3fd509c4ca321"
 FILENAMES = ("split_a_sft", "split_b_rl", "split_c_rft", "split_d_eval")
 HOPS = (2, 3, 4)
+EVAL_QUOTAS = {2: 67, 3: 67, 4: 66}
+SFT_QUOTAS = {2: 480, 3: 480, 4: 240}
+RFT_QUOTAS = {2: 2000, 3: 800, 4: 200}
 TEMPORAL = re.compile(
     r"\b(?:current|currently|now|latest|incumbent|today|nowadays|"
     r"at present|present[- ]day|most recent)\b",
@@ -67,10 +70,75 @@ def group_by_answer(rows):
     return dict(groups)
 
 
-def select_groups(groups, size, rng, quotas=None):
+def select_eval(rows, rng, quotas=EVAL_QUOTAS):
+    """Match hop quotas to answer entities, expanding capacity only for unmatched slots."""
+    groups = group_by_answer(rows)
+    entities = list(groups)
+    rng.shuffle(entities)
+    by_entity_hop = defaultdict(list)
+    for entity in entities:
+        for row in groups[entity]:
+            by_entity_hop[entity, row["hops"]].append(row)
+
+    source, sink = object(), object()
+    graph = defaultdict(dict)
+
+    def edge(start, end, capacity):
+        graph[start][end] = capacity
+        graph[end][start] = 0
+
+    for hop in reversed(HOPS):
+        edge(source, hop, quotas[hop])
+        for entity in entities:
+            candidates = by_entity_hop.get((entity, hop))
+            if candidates:
+                edge(hop, entity, min(2, len(candidates)))
+                rng.shuffle(candidates)
+    for entity in entities:
+        edge(entity, sink, 1)
+
+    def augment():
+        parents = {source: None}
+        queue = deque([source])
+        while queue:
+            node = queue.popleft()
+            for child, capacity in graph[node].items():
+                if capacity and child not in parents:
+                    parents[child] = node
+                    if child is sink:
+                        while child is not source:
+                            parent = parents[child]
+                            graph[parent][child] -= 1
+                            graph[child][parent] += 1
+                            child = parent
+                        return True
+                    queue.append(child)
+        return False
+
+    size = sum(quotas.values())
+    matched = 0
+    for extra_slot in (0, 1):
+        if extra_slot:
+            for entity in entities:
+                graph[entity][sink] += 1
+        while matched < size and augment():
+            matched += 1
+        if matched == size:
+            break
+    assert matched == size, "MuSiQue validation cannot meet hop quotas with at most two rows per entity"
+
+    selected = [row for (entity, hop), candidates in by_entity_hop.items()
+                for row in candidates[:graph[entity].get(hop, 0)]]
+    rng.shuffle(selected)
+    return selected
+
+
+def select_groups(groups, size, rng, quotas=None, *, prioritize_multihop=False):
     """Reserve whole entities, then sample the requested rows within those entities."""
     keys = list(groups)
     rng.shuffle(keys)
+    if prioritize_multihop:
+        keys.sort(key=lambda key: max(row["hops"] for row in groups[key]), reverse=True)
     reserved = {}
 
     def reserve(key):
@@ -98,7 +166,11 @@ def select_groups(groups, size, rng, quotas=None):
     candidates = [row for group in reserved.values() for row in group]
     rng.shuffle(candidates)
     if not quotas:
-        return candidates[:size]
+        if prioritize_multihop:
+            candidates.sort(key=lambda row: row["hops"], reverse=True)
+        selected = candidates[:size]
+        rng.shuffle(selected)
+        return selected
 
     selected, spare = [], []
     remaining = dict(quotas)
@@ -126,7 +198,12 @@ def validate_splits(splits):
         assert entities_left.isdisjoint(entities_right), f"Entity overlap: {left} / {right}"
     a, b, c, d = (splits[name] for name in FILENAMES)
     assert len(a) == 1200 and 6000 <= len(b) <= 8000 and len(c) == 3000 and len(d) == 200
-    assert Counter(row["hops"] for row in d) == {2: 67, 3: 67, 4: 66}
+    assert Counter(row["hops"] for row in a) == SFT_QUOTAS
+    assert Counter(row["hops"] for row in c) == RFT_QUOTAS, "Split C does not match RFT hop quotas"
+    assert Counter(row["hops"] for row in d) == EVAL_QUOTAS
+    entities = Counter(normalize_answer(row["answer"]) for row in d)
+    assert len(entities) >= 150, f"Split D has only {len(entities)} unique answers"
+    assert max(entities.values()) <= 2, "Split D exceeds two questions per answer entity"
 
 
 def write_jsonl(path, rows):
@@ -161,17 +238,17 @@ def prepare_data(output_dir=SPLITS_DIR, seed=42, include_bamboogle=False):
     train = clean_musique(load_musique("train", "train"), "train")
     validation = clean_musique(load_musique("validation", "dev"), "validation")
     rng = random.Random(seed)
-    dev_groups = group_by_answer(validation)
-    d = select_groups(dev_groups, 200, rng, {2: 67, 3: 67, 4: 66})
+    d = select_eval(validation, rng)
     eval_entities = {normalize_answer(row["answer"]) for row in d}
     eval_ids = {row["id"] for row in d}
     train_groups = group_by_answer(row for row in train if row["id"] not in eval_ids)
     blocked = sum(len(train_groups.pop(entity, [])) for entity in eval_entities)
     print(f"Training rows excluded by eval entities: {blocked}")
 
-    a = select_groups(train_groups, 1200, rng, {2: 480, 3: 480, 4: 240})
-    c = select_groups(train_groups, 3000, rng)
-    b = select_groups(train_groups, 8000, rng)
+    a = select_groups(train_groups, 1200, rng, SFT_QUOTAS)
+    # Reserve whole RFT answer groups before RL takes the remaining rare hops.
+    c = select_groups(train_groups, sum(RFT_QUOTAS.values()), rng, RFT_QUOTAS)
+    b = select_groups(train_groups, 8000, rng, prioritize_multihop=True)
     splits = dict(zip(FILENAMES, (a, b, c, d)))
     validate_splits(splits)
     exports = dict(splits)
@@ -199,10 +276,12 @@ def prepare_data(output_dir=SPLITS_DIR, seed=42, include_bamboogle=False):
         for name, rows in exports.items():
             write_jsonl(output_dir / f"{name}.jsonl", rows)
 
-    print(f"{'Split':<16} {'Total':>6} {'2-hop':>6} {'3-hop':>6} {'4-hop':>6}")
+    print(f"{'Split':<16} {'Total':>6} {'2-hop':>6} {'3-hop':>6} {'4-hop':>6} {'Entities':>8} {'Max/entity':>10}")
     for name, rows in splits.items():
         hops = Counter(row["hops"] for row in rows)
-        print(f"{name:<16} {len(rows):>6} {hops[2]:>6} {hops[3]:>6} {hops[4]:>6}")
+        entities = Counter(normalize_answer(row["answer"]) for row in rows)
+        print(f"{name:<16} {len(rows):>6} {hops[2]:>6} {hops[3]:>6} {hops[4]:>6} "
+              f"{len(entities):>8} {max(entities.values()):>10}")
     print("PASS: zero cross-split ID and normalized answer-entity overlap")
     return splits
 

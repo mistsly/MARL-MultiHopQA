@@ -1,9 +1,12 @@
 """OpenAI-compatible chat completions with local Qwen token alignment."""
 
 import asyncio
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 import logging
 from math import isfinite
-from time import perf_counter
+from random import uniform
+from time import monotonic, perf_counter
 
 import httpx
 
@@ -16,6 +19,23 @@ EMPTY_DIAGNOSTICS = {
 }
 
 
+def retry_after_seconds(value):
+    """Read both delta-seconds and HTTP-date forms of Retry-After."""
+    if not value:
+        return 0.0
+    try:
+        delay = float(value)
+    except ValueError:
+        try:
+            deadline = parsedate_to_datetime(value)
+            if deadline.tzinfo is None:
+                deadline = deadline.replace(tzinfo=timezone.utc)
+            delay = (deadline - datetime.now(timezone.utc)).total_seconds()
+        except (ValueError, TypeError, OverflowError):
+            return 0.0
+    return max(0.0, delay) if isfinite(delay) else 0.0
+
+
 class GatewayError(RuntimeError):
     def __init__(self, diagnostics):
         self.diagnostics = diagnostics
@@ -23,8 +43,8 @@ class GatewayError(RuntimeError):
 
 
 class OpenAICompatiblePolicyBackend(BasePolicyBackend):
-    def __init__(self, config, tokenizer, *, temperature=0.2, max_tokens=512,
-                 max_context_tokens=6144, max_attempts=3, transport=None):
+    def __init__(self, config, tokenizer, *, temperature=0.2, max_tokens=384,
+                 max_context_tokens=6144, max_attempts=6, transport=None):
         if min(max_tokens, max_context_tokens, max_attempts) <= 0 or not isfinite(temperature):
             raise ValueError("Teacher token budgets, attempts and temperature must be valid")
         self.config = config
@@ -35,6 +55,7 @@ class OpenAICompatiblePolicyBackend(BasePolicyBackend):
         self.max_attempts = max_attempts
         self.extra_body_supported = None
         self._semaphore = asyncio.Semaphore(config.concurrency)
+        self._retry_not_before = 0.0
         base = config.base_url.rstrip("/")
         self.endpoint = config.endpoint or (base if base.endswith("/chat/completions") else base + "/chat/completions")
         self.client = httpx.AsyncClient(
@@ -56,25 +77,38 @@ class OpenAICompatiblePolicyBackend(BasePolicyBackend):
     def _redact(self, value):
         return value.replace(self.config.api_key, "[REDACTED]") if isinstance(value, str) else None
 
+    async def _wait_for_rate_limit(self):
+        while (remaining := self._retry_not_before - monotonic()) > 0:
+            await asyncio.sleep(remaining)
+
     async def complete(self, messages, *, max_tokens=None):
         payload = {"model": self.config.model, "messages": messages, "temperature": self.temperature,
                    "max_tokens": self.max_tokens if max_tokens is None else max_tokens, "stream": False}
-        started, retries, attempts, status = perf_counter(), 0, 0, None
+        started, transient_failures, rate_limits, status = perf_counter(), 0, 0, None
         tried_without_flag = False
-        while retries < self.max_attempts:
+        for attempts in range(1, self.max_attempts + 1):
             thinking_flag = self.config.disable_thinking and self.extra_body_supported is not False and not tried_without_flag
             body = {**payload, "enable_thinking": False} if thinking_flag else payload
-            attempts += 1
             try:
                 async with self._semaphore:
+                    await self._wait_for_rate_limit()
                     request_started = perf_counter()
                     response = await asyncio.wait_for(
                         self.client.post(self.endpoint, json=body), self.config.timeout_sec,
                     )
-                response_latency_ms = round((perf_counter() - request_started) * 1000, 3)
-                status = response.status_code
+                    response_latency_ms = round((perf_counter() - request_started) * 1000, 3)
+                    status = response.status_code
+                    if status == 429:
+                        rate_limits += 1
+                        base_delay = min(30, 2 ** min(rate_limits, 5))
+                        delay = max(min(30, base_delay + uniform(0, base_delay / 4)),
+                                    retry_after_seconds(response.headers.get("Retry-After")))
+                        self._retry_not_before = max(self._retry_not_before, monotonic() + delay)
+                        LOGGER.warning("Teacher gateway HTTP 429 (attempt %d/%d), cooldown %.2fs",
+                                       attempts, self.max_attempts, delay)
                 if status == 400 and thinking_flag:
                     tried_without_flag = True
+                    error = "Gateway HTTP 400"
                     if "enable_thinking" in response.text.lower():
                         self._mark_unsupported()
                     continue
@@ -93,22 +127,26 @@ class OpenAICompatiblePolicyBackend(BasePolicyBackend):
                             reasoning_content=self._redact(message.get("reasoning_content") or message.get("reasoning")),
                             finish_reason=choice.get("finish_reason"), prompt_tokens=usage.get("prompt_tokens"),
                             completion_tokens=usage.get("completion_tokens"),
-                            response_latency_ms=response_latency_ms,
+                            response_latency_ms=response_latency_ms, rate_limit_responses=rate_limits,
                         )
                     except (ValueError, KeyError, TypeError, IndexError, AttributeError):
                         raise GatewayError(self._diagnostics(
                             started, status, attempts, gateway_error="Invalid chat-completion response",
+                            rate_limit_responses=rate_limits,
                         )) from None
                 error = f"Gateway HTTP {status}"
-                if status != 429 and not 500 <= status <= 599:
+                if status == 429:
+                    continue
+                if not 500 <= status <= 599:
                     break
             except (TimeoutError, httpx.TransportError) as exc:
                 status = None
                 error = f"Gateway transport failure ({type(exc).__name__})"
-            retries += 1
-            if retries < self.max_attempts:
-                await asyncio.sleep(0.5 * 2 ** (retries - 1))
-        raise GatewayError(self._diagnostics(started, status, attempts, gateway_error=error))
+            transient_failures += 1
+            if attempts < self.max_attempts:
+                await asyncio.sleep(min(30, 0.5 * 2 ** min(transient_failures - 1, 6)))
+        raise GatewayError(self._diagnostics(started, status, attempts, gateway_error=error,
+                                            rate_limit_responses=rate_limits))
 
     def _mark_unsupported(self):
         if self.extra_body_supported is not False:

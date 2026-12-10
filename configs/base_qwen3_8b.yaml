@@ -6,12 +6,15 @@ searxng:
   max_concurrency: 4
   cache_db_path: "data/cache/searxng_cache.sqlite"
 retriever:
+  backend: wiki_bm25
   top_k: 3
   max_obs_tokens: 350
+wiki_bm25:
+  index_path: "/dataset/yanluo/Wiki18-100w/tantivy_index"
 harness:
   max_delegations: 4
   max_searches_per_task: 2
-  max_searches: 6
+  max_searches: 8
 lora:
   r: 32
   alpha: 64
@@ -20,5 +23,5 @@ vllm:
   max_model_len: 6144
   gpu_memory_utilization: 0.85
   max_num_seqs: 32
-  max_new_tokens: 256
+  max_new_tokens: 384
   enforce_eager: true

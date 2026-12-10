@@ -10,6 +10,7 @@ from urllib.parse import urlsplit, urlunsplit
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_GATEWAY_CONFIG = ROOT / "docs/API-DUT.json"
 DEFAULT_MODEL = "Qwen3-235B-A22B"
+DEFAULT_CONCURRENCY = 2
 
 
 @dataclass(frozen=True)
@@ -17,7 +18,7 @@ class TeacherConfig:
     base_url: str
     api_key: str = field(repr=False)
     model: str = DEFAULT_MODEL
-    concurrency: int = 4
+    concurrency: int = DEFAULT_CONCURRENCY
     timeout_sec: float = 120
     disable_thinking: bool = True
     endpoint: str | None = None
@@ -55,7 +56,7 @@ def load_teacher_config(path=DEFAULT_GATEWAY_CONFIG, *, model=None, concurrency=
         endpoint = urlunsplit((url.scheme, url.netloc, route.path, "", ""))
 
     try:
-        workers = int(values.get("concurrency", 4)) if concurrency is None else concurrency
+        workers = int(values.get("concurrency", DEFAULT_CONCURRENCY)) if concurrency is None else concurrency
         timeout = float(values.get("timeout_sec", 120))
     except (ValueError, TypeError, OverflowError):
         raise ValueError("Gateway concurrency and timeout_sec must be positive numbers.") from None

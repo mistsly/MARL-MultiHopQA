@@ -12,10 +12,18 @@
   - [x] 提交并打标 `0.3.0-alpha`（`f1780d8`）作为重构前可回退断点
   - [x] 修订 `docs/PROJECT_SPEC.md` 至 v2.0
   - [x] 落盘本长程计划 `docs/PLAN_PHASE3_REFACTOR.md`
-- [ ] **Step 1 · 数据切分重构 + 本地 `wiki18_100w` 检索器落地**
-- [ ] **Step 2 · 严格 POMDP Harness + 预算 MDP + 协议/Few-shot 重构**
-- [ ] **Step 3 · Teacher `<think>` 机制验证 + 新环境 5 题烟测验收**
-- [ ] **Phase 3B · 新口径 Base 对照基线 + 1,200 题采集 + 过滤漏斗 + Stage 1 SFT**
+- [x] **Step 1 · 数据切分重构 + 本地 `wiki18_100w` 检索器落地**（2026-12-10）
+  - [x] `split_d_eval` 达到 200/200 唯一答案实体；`split_c_rft` 预留 `2,000 / 800 / 200` 多跳配额，`split_b_rl` 保留 `3,035` 道 3 跳与 `731` 道 4 跳；四切分 ID 与答案实体零重叠
+  - [x] 完成 21,015,324 段全量 Tantivy BM25 建库（`/dataset/yanluo/Wiki18-100w/tantivy_index`，~14 GiB，5m35s）
+  - [x] 40 题召回审计（查询侧停用词过滤 + NFC/NFD 兼容 + `metrics.py` NFKC 归一化）：实体 Top-3/Top-5 `62.5% / 67.5%`，支撑 Top-3/Top-5 `47.5% / 52.5%`，均值延迟 `14.0 ms`（P95 `24.3 ms`）→ **裁决：不上 CPU Reranker**
+- [x] **Step 2 · 严格 POMDP Harness + 预算 MDP + 协议/Few-shot 重构**（2026-12-10）
+  - [x] `SearcherSubTrajectory` 按委派无状态隔离、隐藏原题（含 Coordinator 复读原题硬拦截）、子任务内 `[Doc ID]` 连续递增
+  - [x] G1/G2 双向有限时域预算注入与硬门控；重写多跳/回溯/全程 `<think>` Few-shot；单轮上限对齐 `384 tokens`；53 项单测与 `smoke_test.py` 全过
+- [x] **Step 3 · Teacher `<reason>` 机制验证 + 新环境 5 题烟测验收**（2026-12-10）
+  - [x] 实证定位 Qwen3 模板会剥离历史 `<think>` 块且当前网关不返回原生 `reasoning_content`；协议思考标签统一迁移为 `<reason>...</reason>`
+  - [x] Teacher 默认并发降至 `2`，网关补齐 `HTTP 429` 共享抖动退避与 `Retry-After`（最多 6 次重试）
+  - [x] 5 题新环境烟测达标：协议通过率 **100%**（0 协议错 / 0 网关错，7 次 429 全恢复）、`<reason>` **60/60 轮 100%**（均长 52.1 / 最大 153 tokens）、终答率 **100%**，多跳拆解与跨轮回溯行为清晰涌现
+- [ ] **Phase 3B · 新口径 Base 对照基线 + 50 题 Pilot → 1,200 题采集 + 过滤漏斗 + Stage 1 SFT**（下一阶段）
 - [ ] **Phase 4 · Stage 2 MARL DAPO（`R0→R3` & 超参消融）+ Stage 3 Post-RL SFT**
 
 ---

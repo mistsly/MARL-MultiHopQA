@@ -20,7 +20,7 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(ROOT))
 
 from envs.harness import MockPolicyBackend, TwoAgentHarness
-from envs.retriever import SearXNGRetriever
+from envs.retriever import build_retriever
 from envs.single_agent import SingleAgentHarness
 from rewards.metrics import compute_em, compute_token_f1, has_alias
 from scripts.prepare_data import write_jsonl
@@ -38,7 +38,6 @@ def load_config(path):
     model = ROOT / config["model_name_or_path"]
     if model.exists():
         config["model_name_or_path"] = str(model)
-    config["searxng"]["cache_db_path"] = str(ROOT / config["searxng"]["cache_db_path"])
     return config
 
 
@@ -122,7 +121,8 @@ def audit_report(rows):
             str(doc.get(field) or "") for doc in result.raw_docs for field in ("title", "content", "snippet")
         ]
         in_docs = has_alias(documents, aliases)
-        in_reports = has_alias(result.reports, aliases)
+        reports = [sub.report_text for sub in result.searcher_trajectories if sub.report_text]
+        in_reports = has_alias(reports, aliases)
         in_observation = has_alias(
             [event["observation"] for event in result.events if "observation" in event], aliases,
         )
@@ -141,7 +141,12 @@ def audit_report(rows):
             "num_delegations": result.num_delegations, "num_searches": result.num_searches,
             "total_gen_tokens": result.total_gen_tokens, "search_queries": result.search_queries,
             "alias_in_raw_docs": in_docs, "alias_in_observations": in_observation,
-            "alias_in_reports": in_reports, "reports": result.reports, "events": result.events,
+            "alias_in_reports": in_reports, "reports": reports, "events": result.events,
+            "searcher_tasks": [
+                {"delegation_idx": sub.delegation_idx, "delegation_text": sub.delegation_text,
+                 "termination_reason": sub.termination_reason, "num_searches": len(sub.search_queries)}
+                for sub in result.searcher_trajectories
+            ],
         })
     counts = Counter(row["category"] for row in failures)
     report = {
@@ -149,7 +154,7 @@ def audit_report(rows):
         "categories": {name: {"count": counts[name], "share": counts[name] / len(failures) if failures else 0.0}
                        for name in CATEGORIES},
         "n_examples_written": min(20, len(failures)),
-        "raw_docs_scope": "Top-K SearXNG results before prompt truncation",
+        "raw_docs_scope": "Top-K documents per search before prompt truncation",
         "match_rule": "SQuAD-normalized alias with contiguous whole-token matching",
     }
     return report, failures[:20]
@@ -240,7 +245,8 @@ async def run_probes(args):
         "mode": args.mode, "model": config["model_name_or_path"], "seed": args.seed,
         "split": str(args.split), "backend": "mock" if mock else "vllm",
         "sampling": {"temperature": 0.0, "top_p": 1.0},
-        "harness": config["harness"], "retriever": config["retriever"],
+        "harness": config["harness"],
+        "retriever": {**config["retriever"], **({"backend": "mock_searxng"} if mock else {})},
         "vllm": config["vllm"], "few_shot": 2,
         "sample_ids": list(by_id),
     }
@@ -250,11 +256,15 @@ async def run_probes(args):
     limit = asyncio.Semaphore(config["vllm"]["max_num_seqs"])
     root_backend = None
     with (TemporaryDirectory(prefix="phase2-mock-") if mock else nullcontext()) as temporary:
-        settings = {**config["searxng"], **config["retriever"], "tokenizer": tokenizer}
+        retrieval_config = config
         if mock:
-            settings.update(cache_db_path=Path(temporary) / "mock.sqlite", proxy=None,
-                            transport=mock_transport(questions))
-        retriever = SearXNGRetriever(**settings)
+            retrieval_config = {
+                **config,
+                "retriever": {**config["retriever"], "backend": "searxng"},
+                "searxng": {**config["searxng"], "cache_db_path": Path(temporary) / "mock.sqlite",
+                            "proxy": None, "transport": mock_transport(questions)},
+            }
+        retriever = build_retriever(retrieval_config, tokenizer)
         if not mock:
             root_backend = VLLMPolicyBackend.from_config(config, seed=args.seed)
 

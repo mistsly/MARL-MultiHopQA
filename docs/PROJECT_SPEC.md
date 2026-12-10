@@ -5,7 +5,7 @@
 > **v2.0 架构修订说明（2026-12-10，基于 `0.3.0-alpha` 复盘）**：
 > 1. **主检索环境切换为确定性本地维基全库（`wiki18_100w` CPU BM25）**，消除公网爬虫限流/退化与 2018–2026 时效错位对 MARL 消融的干扰；`SearXNG` 保留为可选实时网页/OOD 插件（补齐降级熔断）。
 > 2. **收紧为严格 POMDP + 按委派无状态 Searcher**：Searcher 不再读取全局原题，每次 `<delegate>` 启动独立子任务上下文，强制 Coordinator 承担多跳拆解职责并原生对齐 `R1`/`R3` 信用分配。
-> 3. **有限时域预算显式马尔可夫化**：统一预算上限为 `max_delegations=4, max_searches_per_task=2, max_searches=8`，在每轮 Observation 中注入剩余额度提示，并同步修复 `split_d_eval` 实体坍缩与 Teacher `<think>` 蒸馏一致性。
+> 3. **有限时域预算显式马尔可夫化**：统一预算上限为 `max_delegations=4, max_searches_per_task=2, max_searches=8`，在每轮 Observation 中注入剩余额度提示，并同步修复 `split_d_eval` 实体坍缩与 Teacher `<reason>` 蒸馏一致性。
 
 ---
 
@@ -116,11 +116,11 @@ Agentic-RL/
 
 * **角色信息边界（严格 POMDP）**：
   * **Agent A（`coordinator` 主控规划者）**：持有原始全局 `Question` 与历史 `<delegate>` / `Searcher report`，**绝不接触原始检索文档噪声**。合法动作二选一：
-    * 派发子任务：`<think>...</think><delegate>自包含的单一聚焦子问题或待查实体</delegate>`
-    * 输出终答：`<think>...</think><answer>精简最终答案</answer>`
+    * 派发子任务：`<reason>...</reason><delegate>自包含的单一聚焦子问题或待查实体</delegate>`
+    * 输出终答：`<reason>...</reason><answer>精简最终答案</answer>`
   * **Agent B（`searcher` 检索执行者）**：**隐藏原始全局 `Question`，且按每次 `<delegate>` 无状态重置上下文**（仅在当次委派的最多 2 次检索之间保持上下文记忆）。因此 Coordinator 必须传递自包含的子任务（含上一跳已查出的中间实体），从结构上阻断 Coordinator 搭便车，并使 `R1`/`R3` 子任务级信用归因干净解耦。合法动作二选一：
-    * 调用检索：`<think>...</think><search>精确检索关键词</search>`
-    * 汇报证据：`<think>...</think><report>带 [Doc ID] 出处的精简证据摘要（若未查到需明确说明缺失信息）</report>`
+    * 调用检索：`<reason>...</reason><search>精确检索关键词</search>`
+    * 汇报证据：`<reason>...</reason><report>带 [Doc ID] 出处的精简证据摘要（若未查到需明确说明缺失信息）</report>`
 * **有限时域马尔可夫预算门控**：
   * 统一预算上限：`max_delegations = 4`，`max_searches_per_task = 2`，`max_searches = 8`（`4 × 2` 严格一致，无跨委派余量错位）。
   * **显式状态注入**：Harness 在每条发给 Coordinator、Searcher（以及对照组 `SingleAgentHarness`）的 Observation 中显式附带当前剩余预算提示（当剩余额度为 `0` 时明确提示本轮必须 `<report>` 或 `<answer>`）。
@@ -135,8 +135,8 @@ Agentic-RL/
 
 ### 4.4 Stage 1 Teacher 蒸馏与 SFT 一致性规范（Phase 3A-fix → 3B）
 
-* **短 `<think>` 推理链必备**：Teacher 采集与学生 SFT 轨迹必须稳定包含简洁 `<think>...</think>`（2–4 句），既避免深度思考模型的千字失控，也禁止因 `enable_thinking=False` 模板抑制导致 `<think>` 完全丢失。
-* **Few-shot 教学对齐**：Teacher 使用的 Few-shot 必须覆盖 **（1）2-hop+ 递进拆解**、**（2）首轮搜空改写与回溯汇报**、**（3）全程统一带 `<think>`** 与**预算收尾示范**。
+* **短 `<reason>` 推理链必备**：Teacher 采集与学生 SFT 轨迹必须稳定包含简洁 `<reason>...</reason>`（2–4 句），该标签承载可见的协议推理。Teacher 可在 `enable_thinking=False` 时继续输出它。真实烟测以 `reason_block_rate` 统计完整推理块的轮次占比，验收要求为 100%。
+* **Few-shot 教学对齐**：Teacher 使用的 Few-shot 必须覆盖 **（1）2-hop+ 递进拆解**、**（2）首轮搜空改写与回溯汇报**、**（3）全程统一带 `<reason>`** 与**预算收尾示范**。
 * **SFT 导出 0-shot 对齐红线**：Phase 3B 将 Teacher 原始轨迹转为 Stage 1 SFT 训练集时，**必须剥离 Teacher 的 Few-shot 前缀**，严格重构为学生推理期使用的 **0-shot `SYSTEM_PROMPTS`**，避免训练/RL 推理提示词错配。
 * **单轮长度预算对齐**：对齐 Teacher 采集与学生 vLLM Rollout 的单轮 `max_new_tokens`（如统一 `384` 或 `512`），防止学生在 RL 期因复现 Teacher 风格触发 `generation_length` 截断。
 
@@ -157,8 +157,8 @@ Agentic-RL/
 
 * **Phase 1（已完成，`0.1.0`）**：工程脚手架 + `MuSiQue-Ans` 初步切分 + SearXNG 客户端 + 初版 2-Agent Harness + 冒烟测试。
 * **Phase 2（已完成，`0.2.0`）**：vLLM Multi-LoRA + Sleep Mode 48GB 显存验证 + 纯 Base 零训练 4 探针（证实 Stage 1 SFT 必要性）。
-* **Phase 3A（已完成断点，`0.3.0-alpha`）**：Teacher OpenAI 网关打通与 5 题烟测，暴露检索退化、验证集坍缩、POMDP 泄漏与 `<think>` 缺失问题。
-* **Phase 3A-fix（当前）**：按 v2.0 规格重构——落地本地 `wiki18_100w` 检索器、重构 `split_d_eval`/`split_b_rl`、升级严格 POMDP 无状态 Searcher + 预算状态、修复 Teacher `<think>` 与多跳 Few-shot 并通过新环境烟测验收（详见 `docs/PLAN_PHASE3_REFACTOR.md`）。
+* **Phase 3A（已完成断点，`0.3.0-alpha`）**：Teacher OpenAI 网关打通与 5 题烟测，暴露检索退化、验证集坍缩、POMDP 泄漏及旧思考标签缺失问题。
+* **Phase 3A-fix（当前）**：按 v2.0 规格重构——落地本地 `wiki18_100w` 检索器、重构 `split_d_eval`/`split_b_rl`、升级严格 POMDP 无状态 Searcher + 预算状态、修复 Teacher `<reason>` 与多跳 Few-shot 并通过新环境烟测验收（详见 `docs/PLAN_PHASE3_REFACTOR.md`）。
 * **Phase 3B**：在新口径下补跑纯 Base 对照基线 → 采集 `split_a_sft` 1,200 题轨迹 → 质量过滤与 0-shot SFT 数据构造 → 编写 `train/run_sft.py` 分别训练 `adapter_coord` / `adapter_search` → 0-shot 复跑 4 探针验收。
 * **Phase 4**：Stage 2 MARL DAPO 消融实验（`R0→R3` + 超参对照）与 Stage 3 Post-RL 标准 SFT。
 

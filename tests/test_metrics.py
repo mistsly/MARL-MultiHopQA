@@ -33,3 +33,11 @@ def test_empty_strings_and_missing_answers():
     assert compute_answer_score("", ["Tokyo"]) == 0.0
     assert compute_answer_score("Tokyo", []) == 0.0
     assert compute_answer_score(None, [""]) == 0.0
+
+
+def test_normalize_answer_matches_unicode_equivalents():
+    from rewards.metrics import has_alias
+
+    assert normalize_answer("Ｔｈｅ Cafe\u0301！") == "café"
+    assert compute_em("Cafe\u0301", ["Café"]) == 1.0
+    assert has_alias(["It is called Cafe\u0301."], ["Ｃａｆé"])

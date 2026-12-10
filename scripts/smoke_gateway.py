@@ -51,8 +51,12 @@ def print_level2(summary):
     def pct(value):
         return "—" if value is None else f"{value:.2%}"
 
-    markdown("Level 2 | Teacher and SearXNG", ["Metric", "Value"], [
-        ("Questions", summary["n"]), ("Protocol pass", pct(summary["protocol_pass_rate"])),
+    markdown("Level 2 | Teacher and Retriever", ["Metric", "Value"], [
+        ("Questions", summary["n"]),
+        ("Protocol pass", pct(summary["protocol_pass_rate"])),
+        ("Answered", pct(summary["answered_rate"])),
+        ("reason_block_rate", f"{pct(summary['reason_block_rate'])} ({summary['reason_turns']}/{summary['num_turns']})"),
+        ("HTTP 429 responses", summary["rate_limit_responses"]),
         ("EM", pct(summary["em_distribution"]["mean"])), ("Token F1", pct(summary["f1_distribution"]["mean"])),
         ("Mean/max turn tokens", f"{summary['turn_tokens']['mean']} / {summary['turn_tokens']['max']}"),
         ("Mean/max episode tokens", f"{summary['episode_tokens']['mean']} / {summary['episode_tokens']['max']}"),
@@ -60,13 +64,13 @@ def print_level2(summary):
         ("Episodes with reasoning copied into visible content", summary["reasoning_in_raw_content"]["count"]),
         ("Episodes with overlength truncation", summary["has_overlength_truncation"]["count"]),
         ("Mean question latency (s)", summary["mean_question_latency_sec"]),
-        ("SearXNG queries", summary["num_searches"]),
-        ("SearXNG cache hit", pct(summary["search_cache_hit_rate"])),
+        ("Retriever queries", summary["num_searches"]),
+        ("Retriever cache hit", pct(summary["search_cache_hit_rate"])),
     ])
 
 
 async def main(args):
-    teacher = load_teacher_config(model=args.model)
+    teacher = load_teacher_config(model=args.model, concurrency=args.concurrency)
     project = load_config(args.config)
     tokenizer = load_tokenizer(project, mock=False)
     rows = smoke_questions(read_questions(args.input), args.limit)
@@ -74,6 +78,7 @@ async def main(args):
         raise ValueError("No smoke questions in the selected input")
     async with OpenAICompatiblePolicyBackend(
         teacher, tokenizer, max_context_tokens=project["vllm"]["max_model_len"],
+        max_tokens=project["vllm"]["max_new_tokens"],
     ) as backend:
         try:
             diagnostics = await backend.complete([{"role": "user", "content": "Reply with exactly: OK"}],
@@ -108,6 +113,7 @@ if __name__ == "__main__":
     parser.add_argument("--input", type=Path, default=DEFAULT_INPUT)
     parser.add_argument("--output-dir", type=Path, default=ROOT / "outputs/phase3_smoke")
     parser.add_argument("--model")
+    parser.add_argument("--concurrency", type=int)
     parser.add_argument("--limit", type=int, default=5)
     try:
         asyncio.run(main(parser.parse_args()))

@@ -3,13 +3,14 @@
 from collections import Counter
 import re
 import string
+from unicodedata import normalize
 
 ARTICLES = re.compile(r"\b(a|an|the)\b")
 PUNCTUATION = str.maketrans("", "", string.punctuation)
 
 
 def normalize_answer(text: str) -> str:
-    text = text.lower().translate(PUNCTUATION)
+    text = normalize("NFKC", text).lower().translate(PUNCTUATION)
     return " ".join(ARTICLES.sub(" ", text).split())
 
 
