@@ -129,7 +129,7 @@ Agentic-RL/
   * `EpisodeResult` 记录 **1 条 Coordinator `AgentTrajectory`** + **$K$ 条独立 `SearcherSubTrajectory`**（$0 \le K \le 4$，每条绑定 `delegation_idx`、`delegation_text`、`report_text`、`raw_docs`、`search_queries` 与完整 `AgentTrajectory`）。
   * 所有轨迹必须在交互发生时以 Token ID 列表增量拼接生成，严禁事后正则反推：
     * `input_ids`：完整 ChatML 上下文 Token IDs（Searcher 无连续 `user` 消息畸形）。
-    * `loss_mask`：仅该角色自身生成的 Token（**必须包含结尾 `<|im_end|>`**）为 `1`，其余（System Prompt、用户问题、委派指令、预算提示、检索 Observation）全部为 `0`。
+    * `loss_mask`：仅该角色自身生成的 Token（**必须包含结尾止停词 `<|endoftext|>`（ID `151643`）**）为 `1`，其余（System Prompt、用户问题、委派指令、预算提示、检索 Observation）全部为 `0`。
     * `logprobs`：Rollout 阶段旧策略 logprob。
     * `turn_spans`：每轮发言的 `(start_idx, end_idx)`，用于支持 `Turn-level` 梯度归一化。
 
@@ -158,13 +158,13 @@ Agentic-RL/
 * **Phase 1（已完成，`0.1.0`）**：工程脚手架 + `MuSiQue-Ans` 初步切分 + SearXNG 客户端 + 初版 2-Agent Harness + 冒烟测试。
 * **Phase 2（已完成，`0.2.0`）**：vLLM Multi-LoRA + Sleep Mode 48GB 显存验证 + 纯 Base 零训练 4 探针（证实 Stage 1 SFT 必要性）。
 * **Phase 3A（已完成断点，`0.3.0-alpha`）**：Teacher OpenAI 网关打通与 5 题烟测，暴露检索退化、验证集坍缩、POMDP 泄漏及旧思考标签缺失问题。
-* **Phase 3A-fix（当前）**：按 v2.0 规格重构——落地本地 `wiki18_100w` 检索器、重构 `split_d_eval`/`split_b_rl`、升级严格 POMDP 无状态 Searcher + 预算状态、修复 Teacher `<reason>` 与多跳 Few-shot 并通过新环境烟测验收（详见 `docs/PLAN_PHASE3_REFACTOR.md`）。
-* **Phase 3B**：在新口径下补跑纯 Base 对照基线 → 采集 `split_a_sft` 1,200 题轨迹 → 质量过滤与 0-shot SFT 数据构造 → 编写 `train/run_sft.py` 分别训练 `adapter_coord` / `adapter_search` → 0-shot 复跑 4 探针验收。
-* **Phase 4**：Stage 2 MARL DAPO 消融实验（`R0→R3` + 超参对照）与 Stage 3 Post-RL 标准 SFT。
+* **Phase 3A-fix（已完成，`0.3.0-beta`）**：按 v2.0 规格重构——落地本地 `wiki18_100w` Tantivy BM25 检索器、重构 `split_d_eval`/`split_b_rl`/`split_c_rft`、升级严格 POMDP 无状态 Searcher + 预算状态、迁移 `<reason>` 协议与多跳 Few-shot 并通过新环境烟测验收。
+* **Phase 3B（已完成，`0.4.0`）**：完成 v2.0 纯 Base 对照基线、全量 1,200 题 `split_a_sft` 采集、角色不对称 0-shot SFT 漏斗导出（206 Coord / 2,982 Searcher）、定位并修复纯基座 `151645 → 151643` 冻结 `lm_head` 止停塌缩、完成双角色 LoRA SFT 训练并通过 0-shot 4 探针验收（协议报错 `0%`、`Pass@8 = 50%`、有效梯度区 `46.67%`）。
+* **Phase 4（当前待启动）**：Stage 2 MARL DAPO 消融实验（`R0→R3` + 超参对照）与 Stage 3 Post-RL 标准 SFT。
 
 ### 编码硬约束（Engineering Guardrails）
 
-1. **Tokenizer 止停对齐**：`Qwen3-8B-Base` 必须显式将 ChatML 的 `<|im_end|>` 设为生成停止词，且在 `loss_mask` 中标记为 `1`。
+1. **Tokenizer 止停对齐**：`Qwen3-8B-Base` 冻结 `lm_head` 中 `<|im_end|>`（`151645`）范数坍缩且与未使用字节 token 重合（`cos=1.0`），因此所有助手轮必须统一使用原生 EOS **`<|endoftext|>`（ID `151643`）** 作为生成停止词并在 `loss_mask` 中标记为 `1`（`system`/`user` 上下文框架仍保留标准 ChatML `<|im_start|>...<|im_end|>\n`）。
 2. **禁止事后正则算 Mask**：Coordinator 与每条 `SearcherSubTrajectory` 的 `loss_mask` 必须由 `harness.py` 在增量拼接 Token IDs 时同步生成。
 3. **显存安全**：任何涉及 `Qwen3`（词表 ~151k）的训练脚本禁止直接物化完整 `[B, L, V]` float32 Logits，必须使用分块计算 / `Liger-Kernel`；检索服务必须纯 CPU 运行，零 GPU 显存开销。
 4. **测试隔离**：所有开发期单元测试必须支持 Mock LLM 与离线 Mock Retriever 模式，确保无 GPU 占用时即可 100% 跑通协议、检索封装、严格 POMDP 隔离与 `loss_mask` 校验。

@@ -23,12 +23,13 @@
   - [x] 实证定位 Qwen3 模板会剥离历史 `<think>` 块且当前网关不返回原生 `reasoning_content`；协议思考标签统一迁移为 `<reason>...</reason>`
   - [x] Teacher 默认并发降至 `2`，网关补齐 `HTTP 429` 共享抖动退避与 `Retry-After`（最多 6 次重试）
   - [x] 5 题新环境烟测达标：协议通过率 **100%**（0 协议错 / 0 网关错，7 次 429 全恢复）、`<reason>` **60/60 轮 100%**（均长 52.1 / 最大 153 tokens）、终答率 **100%**，多跳拆解与跨轮回溯行为清晰涌现
-- [ ] **Phase 3B · 新口径 Base 对照基线 + 50 题 Pilot → 1,200 题采集 + 过滤漏斗 + Stage 1 SFT**（进行中）
+- [x] **Phase 3B · 新口径 Base 对照基线 + 50 题 Pilot → 1,200 题采集 + 过滤漏斗 + Stage 1 SFT**（2026-12-11，`0.4.0`）
   - [x] v2.0 纯 `Qwen3-8B-Base` 4 探针基线完成（`outputs/phase2_probes_v2`）：G2 EM `11.67%` vs G1 `1.67%`（7 倍碾压），协议报错率 `3.33%`，撞委派上限 `23.33%`，`Pass@8 = 13.33%`（`k=0` 死亡区 `86.67%`）
   - [x] 50 题 Pilot 审计完成，放宽 `max_obs_tokens: 350 → 512` 并补全 Searcher 禁外部常识约束
   - [x] `scripts/build_sft_dataset.py` 与 `train/run_sft.py`（Liger-Kernel + Warmup/Cosine + 峰值显存监控）完成实现与 4090 CUDA 烟测
-  - [ ] 全量 1,200 题采集（`outputs/phase3_raw_v2/qwen3_235b_512_raw.jsonl` 运行中）→ 0-shot SFT 导出 → 双角色 LoRA 训练（带显存连续占位保护）→ 0-shot 4 探针验收
-- [ ] **Phase 4 · Stage 2 MARL DAPO（`R0→R3` & 超参消融）+ Stage 3 Post-RL SFT**
+  - [x] 全量 1,200 题采集完成（`outputs/phase3_raw_v2/qwen3_235b_512_raw.jsonl`，0 `backend_error`）→ 导出 0-shot SFT 数据（206 Coordinator / 2,982 Searcher，3,188/3,188 零掩码泄漏）
+  - [x] 定位 `Qwen3-8B-Base` 冻结 `lm_head` 中 `<|im_end|>`（151645）坍缩根因并切换为 `<|endoftext|>`（151643），单进程连续显存占位完成双角色 LoRA SFT（峰值 `17.16 / 17.69 GiB`）并通过 0-shot 4 探针验收：**协议报错 `0%`、撞限 `0%`、G2 EM `18.33%` / F1 `26.94%`、`Pass@8 = 50.0%`、有效梯度区 `1<=k<=7 = 46.67%`**
+- [ ] **Phase 4 · Stage 2 MARL DAPO（`R0→R3` & 超参消融）+ Stage 3 Post-RL SFT**（下一阶段，待确认启动）
 
 ---
 
@@ -43,6 +44,7 @@
 | **ADR-5** | 数据与评测重构 | `split_d_eval` 强制单答案实体上限（`max_per_entity <= 2`）；`split_b_rl` 优先于 `split_c_rft` 获取稀缺 3/4-hop 题；旧 `0.2.0` 探针数据仅作历史参考，新架构落地后补跑新口径基线 | 原 `split_d_eval` 200 题坍缩为仅 48 个唯一答案（单一过时实体占 Probe 1 3-hop 的 55%），评测失真严重。 |
 | **ADR-6** | Teacher 蒸馏与 SFT 一致性 | 必须恢复 Teacher 短 `<think>`（2–4 句）、重写“多跳拆解 + 搜空回溯” Few-shot；**Phase 3B 导出 SFT 时必须剥离 Few-shot 前缀对齐 0-shot `SYSTEM_PROMPTS`**；对齐 Teacher/Student 单轮 `max_new_tokens` | 原 `enable_thinking=False` 导致 29 轮烟测 0 次 `<think>`，且单轮 Few-shot 诱发 Teacher 把 4-hop 原题打包成 1 条委派；SFT 与 RL 提示词不一致会引入严重分布偏移。 |
 | **ADR-7** | 共享 GPU 显存连续占位防抢占 | 在多阶段训练/评测切换（如 `coord SFT → search SFT → vLLM probe`）及 Phase 4 `vLLM.sleep()` 切换训练的短暂释放窗口，通过受控显存占位或同进程平滑交接保持合理显存占用，避免多用户环境下被其他任务趁隙挤掉 | 本机为多用户共享 48GB 4090，权重重载或 vLLM 休眠瞬间若显存骤降，极易被外部新任务抢占导致 OOM 中断长程训练。 |
+| **ADR-8** | 纯基座冻结 `lm_head` 助手止停词对齐 | 助手轮止停 token 由 `<|im_end|>`（151645）切换为 `Qwen3-8B-Base` 原生 EOS **`<|endoftext|>`（151643）**；`system`/`user` 框架仍保持 `<|im_start|>...<|im_end|>\n` | 实测 `Qwen3-8B-Base` 冻结 `lm_head` 中 `W[151645]` 范数坍缩（`0.4009`）且与未使用字节 token `177..185`（``）余弦相似度严格为 `1.0000`，导致冻结 `lm_head` 的 LoRA 60/60 局吐乱码失控；而 `W[151643]` 范数 `1.8077` 且方向唯一，切换后 0-shot 协议报错率立刻从 `100%` 降至 `0.00%`，且零额外显存/Adapter 体积开销，完整保留 `disable_adapter()` 零参考显存 KL 特性。 |
 
 ---
 
