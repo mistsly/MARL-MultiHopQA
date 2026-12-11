@@ -235,28 +235,20 @@ class TwoAgentHarness:
         self.chat = ChatML(tokenizer, backend, few_shot=few_shot)
         self.im_end = self.chat.im_end
 
-    def _searches_left(self, result, sub):
-        return min(self.max_searches_per_task - len(sub.search_queries),
-                   self.max_searches - result.num_searches)
-
-    async def _run_searcher(self, result, delegation, question):
-        delegation_idx = result.num_delegations + 1
-        remaining = min(self.max_searches_per_task, self.max_searches - result.num_searches)
+    async def _run_searcher(self, sub, events, question, remaining):
         trajectory = self.chat.start(
             "searcher", self.system_prompts["searcher"],
-            f"Task: {delegation}\n{search_budget(remaining, for_task=True)}", private_question=question,
+            f"Task: {sub.delegation_text}\n{search_budget(remaining, for_task=True)}", private_question=question,
         )
-        sub = SearcherSubTrajectory(delegation_idx, delegation, trajectory)
-        result.searcher_trajectories.append(sub)
-        result.events[-1]["delegation_idx"] = delegation_idx
+        sub.trajectory = trajectory
 
         try:
             while True:
-                action = await self.chat.act(trajectory, result.events, delegation_idx=delegation_idx)
+                action = await self.chat.act(trajectory, events, delegation_idx=sub.delegation_idx)
                 if action.tag == "report":
                     sub.report_text = action.content
                     return sub
-                if self._searches_left(result, sub) == 0:
+                if remaining == 0:
                     sub.termination_reason = "search_limit"
                     return sub
 
@@ -266,10 +258,11 @@ class TwoAgentHarness:
                 sub.search_queries.append(action.content)
                 sub.raw_docs.extend(retrieved.raw_docs)
                 visible_observation = redact_question(retrieved.observation, question)
-                result.events.append({"query": action.content, "observation": visible_observation,
-                                      "raw_docs": retrieved.raw_docs, "cache_hit": retrieved.cache_hit,
-                                      "delegation_idx": delegation_idx})
-                budget = search_budget(self._searches_left(result, sub), for_task=True)
+                events.append({"query": action.content, "observation": visible_observation,
+                               "raw_docs": retrieved.raw_docs, "cache_hit": retrieved.cache_hit,
+                               "delegation_idx": sub.delegation_idx})
+                remaining -= 1
+                budget = search_budget(remaining, for_task=True)
                 self.chat.user_message(trajectory, f"Search observation:\n{visible_observation}\n{budget}")
         except ProtocolError:
             sub.termination_reason = "protocol_error"
@@ -277,6 +270,19 @@ class TwoAgentHarness:
         except PolicyBackendError:
             sub.termination_reason = "backend_error"
             raise
+
+    async def run_searcher_task(self, delegation, *, question, prior_searches=0, delegation_idx=1):
+        """Replay a fixed delegation with the original remaining budget and a fresh context."""
+        if not 0 <= prior_searches <= self.max_searches:
+            raise ValueError("prior_searches exceeds the episode search budget")
+        sub = SearcherSubTrajectory(delegation_idx, delegation, AgentTrajectory("searcher"))
+        events = []
+        remaining = min(self.max_searches_per_task, self.max_searches - prior_searches)
+        try:
+            await self._run_searcher(sub, events, question, remaining)
+        except (ProtocolError, PolicyBackendError):
+            pass  # The core records the specific failure on the subtrajectory.
+        return sub, events
 
     async def run_episode(self, question: str) -> EpisodeResult:
         coordinator = self.chat.start(
@@ -298,7 +304,12 @@ class TwoAgentHarness:
                 if question and question in decision.content:
                     raise ProtocolError("global_question_in_task", "Delegate a focused task without the global question")
 
-                sub = await self._run_searcher(result, decision.content, question)
+                idx = result.num_delegations + 1
+                remaining = min(self.max_searches_per_task, self.max_searches - result.num_searches)
+                sub = SearcherSubTrajectory(idx, decision.content, AgentTrajectory("searcher"))
+                result.searcher_trajectories.append(sub)
+                result.events[-1]["delegation_idx"] = idx
+                await self._run_searcher(sub, result.events, question, remaining)
                 if sub.termination_reason != "reported":
                     result.termination_reason = sub.termination_reason
                     break

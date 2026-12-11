@@ -1,0 +1,603 @@
+"""Single-device MARL DAPO using versioned vLLM rollouts and a resident PEFT trainer."""
+
+import argparse
+import asyncio
+from collections import defaultdict
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+import json
+from math import isfinite, sqrt
+from pathlib import Path
+from random import Random
+from shutil import rmtree
+from statistics import mean
+import sys
+from tempfile import TemporaryDirectory
+from time import perf_counter
+
+import torch
+from torch.nn import functional as F
+from torch.utils.checkpoint import checkpoint
+import yaml
+
+ROOT = Path(__file__).resolve().parents[1]
+if __package__ in (None, ""):
+    sys.path.insert(0, str(ROOT))
+
+from envs.harness import EOS_TOKEN, AgentTrajectory, EpisodeResult, TwoAgentHarness
+from envs.retriever import build_retriever
+from rewards.base import EpisodeRewards, RewardComposer, RewardConfig
+from rewards.metrics import compute_em, compute_token_f1
+from rewards.multihop_rewards import apply_counterfactual_credit, score_searcher_grounding
+from scripts.probe_baseline import balanced_sample, load_config, load_tokenizer
+from train.rollout_engine import VLLMPolicyBackend
+from train.run_sft import causal_assistant_states, collate
+
+ROLES = ("coordinator", "searcher")
+ROLE_ADAPTERS = dict(zip(ROLES, ("adapter_coord", "adapter_search")))
+REFERENCE_ADAPTERS = dict(zip(ROLES, ("sft_ref_coord", "sft_ref_search")))
+GIB = 2**30
+
+
+def chunked_logprobs_entropy(states, targets, weight, chunk_size=128):
+    """Keep at most one [chunk_size, vocab] projection live on forward/backward."""
+    def project(chunk, labels):
+        logits = F.linear(chunk, weight).float()
+        log_probs = F.log_softmax(logits, dim=-1)
+        selected = log_probs.gather(1, labels[:, None]).squeeze(1)
+        with torch.no_grad():
+            entropy = -(log_probs.exp() * log_probs).sum(-1)
+        return selected, entropy
+
+    pieces = zip(states.split(chunk_size), targets.split(chunk_size), strict=True)
+    results = [checkpoint(project, chunk, labels, use_reentrant=False)
+               if torch.is_grad_enabled() and chunk.requires_grad else project(chunk, labels)
+               for chunk, labels in pieces]
+    logprobs, entropy = zip(*results, strict=True)
+    return torch.cat(logprobs), torch.cat(entropy)
+
+
+def clipped_objective(new, old, advantage, eps_low, eps_high):
+    ratio = (new - old).clamp(-20.0, 20.0).exp()
+    clipped = ratio.clamp(1 - eps_low, 1 + eps_high)
+    return torch.minimum(ratio * advantage, clipped * advantage), ratio != clipped
+
+
+def reduce_token_loss(values, turn_lengths, mode):
+    if mode == "token":
+        return values.sum(), values.numel()
+    return torch.stack([turn.mean() for turn in values.split(turn_lengths)]).sum(), len(turn_lengths)
+
+
+def active_roles(settings, update_index):
+    if settings["update_schedule"] == "sync":
+        return ROLES
+    return (ROLES[(update_index // settings["alternating_interval"]) % len(ROLES)],)
+
+
+def standardized(rows):
+    """Weight episodes equally. Each row may contain several independently scored subtasks."""
+    center = mean(mean(row) for row in rows)
+    spread = sqrt(mean(mean((reward - center)**2 for reward in row) for row in rows))
+    return [[(reward - center) / spread if spread >= 1e-6 else 0.0 for reward in row] for row in rows]
+
+
+@dataclass
+class Rollout:
+    episode: EpisodeResult
+    reward: EpisodeRewards
+    em: float
+    f1: float
+
+
+@dataclass
+class Sample:
+    trajectory: AgentTrajectory
+    advantage: float
+
+
+def group_samples(rollouts):
+    coord_adv = standardized([[row.reward.coordinator] for row in rollouts])
+    search_adv = standardized([
+        row.reward.searchers or [row.reward.breakdown["team_reward"]] for row in rollouts
+    ])
+    samples = []
+    for row, coord, search in zip(rollouts, coord_adv, search_adv, strict=True):
+        episode = row.episode
+        samples.append(Sample(episode.coordinator_trajectory, coord[0]))
+        samples.extend(Sample(sub.trajectory, advantage)
+                       for sub, advantage in zip(episode.searcher_trajectories,
+                                                 search[:len(episode.searcher_trajectories)], strict=True))
+    return [sample for sample in samples if sample.trajectory.turn_spans]
+
+
+class HopSampler:
+    """Draw from shuffled hop buckets without repeating questions in a collection step."""
+    def __init__(self, rows, weights, seed):
+        self.rng = Random(seed)
+        self.weights = weights
+        self.buckets = {hop: [row for row in rows if row["hops"] == hop] for hop in weights}
+        if any(weight > 0 and not self.buckets[hop] for hop, weight in weights.items()):
+            raise ValueError("Every positively weighted hop requires questions")
+        for bucket in self.buckets.values():
+            self.rng.shuffle(bucket)
+
+    def draw(self, excluded):
+        choices = [(hop, next((row for row in bucket if row["id"] not in excluded), None))
+                   for hop, bucket in self.buckets.items() if self.weights[hop] > 0]
+        choices = [(hop, row) for hop, row in choices if row is not None]
+        if not choices:
+            return None
+        chosen, row = self.rng.choices(choices, weights=[self.weights[hop] for hop, _ in choices])[0]
+        bucket = self.buckets[chosen]
+        bucket.remove(row)
+        bucket.append(row)
+        return row
+
+
+async def gather_rollouts(harness_factory, rows, *, count, semaphore):
+    async def one(row):
+        async with semaphore:
+            result = await harness_factory().run_episode(row["question"])
+        aliases = row["answer_aliases"]
+        return result, compute_em(result.final_answer, aliases), compute_token_f1(result.final_answer, aliases)
+
+    return await asyncio.gather(*(one(row) for row in rows for _ in range(count)))
+
+
+async def add_counterfactuals(row, rollouts, config, settings, harness_factory, semaphore, rng):
+    if config.stage != "R3" or not 0 < sum(out.em for out in rollouts) < len(rollouts):
+        return 0
+
+    async def resample(sub, prior):
+        async with semaphore:
+            result, events = await harness_factory().run_searcher_task(
+                sub.delegation_text, question=row["question"], prior_searches=prior,
+                delegation_idx=sub.delegation_idx,
+            )
+        if result.termination_reason != "reported":
+            return 0.0
+        grounding = score_searcher_grounding(
+            result.report_text, result.raw_docs, row["answer_aliases"], config,
+            outputs=(event["output"] for event in events if event.get("role") == "searcher"),
+        )
+        return config.lambda_searcher * grounding["quality"]
+
+    selected = []
+    for i, out in enumerate(rollouts):
+        if out.reward.breakdown["gate"]:
+            continue
+        prior = 0
+        for sub in out.episode.searcher_trajectories:
+            if rng.random() < settings["cf_prob"]:
+                selected.append((i, sub, prior))
+            prior += len(sub.search_queries)
+    if not selected:
+        return 0
+    repeats = settings["cf_rollouts"]
+    samples = await asyncio.gather(*(resample(sub, prior) for _, sub, prior in selected for _ in range(repeats)))
+    baselines = defaultdict(dict)
+    for offset, (i, sub, _) in enumerate(selected):
+        baselines[i][sub.delegation_idx] = mean(samples[offset * repeats:(offset + 1) * repeats])
+    for i, scores in baselines.items():
+        rollouts[i].reward = apply_counterfactual_credit(rollouts[i].reward, scores, config)
+    return len(samples)
+
+
+async def collect_groups(sampler, harness_factory, composer, settings, roles, semaphore, rng):
+    wanted = settings["questions_per_step"]
+    group_size = settings["group_size"]
+    budget = wanted * settings["dynamic_sampling_max_resample_factor"]
+    accepted, training, excluded = [], [], set()
+    attempts = skipped = cf_samples = 0
+    while len(accepted) < wanted and attempts < budget:
+        proposed = []
+        for _ in range(min(wanted - len(accepted), budget - attempts)):
+            row = sampler.draw(excluded)
+            if row is None:
+                break
+            proposed.append(row)
+            excluded.add(row["id"])
+        if not proposed:
+            break
+        results = await gather_rollouts(harness_factory, proposed, count=group_size, semaphore=semaphore)
+        for i, row in enumerate(proposed):
+            attempts += 1
+            rollouts = [Rollout(result, composer.score(result, answer_aliases=row["answer_aliases"],
+                                                        question=row["question"]), em, f1)
+                        for result, em, f1 in results[i * group_size:(i + 1) * group_size]]
+            cf_samples += await add_counterfactuals(row, rollouts, composer.config, settings, harness_factory,
+                                                     semaphore, rng)
+            samples = [sample for sample in group_samples(rollouts) if sample.trajectory.role in roles]
+            if not any(sample.advantage for sample in samples):
+                skipped += 1
+                continue
+            accepted.append(rollouts)
+            training.extend(samples)
+    return accepted, training, {"groups_attempted": attempts, "groups_accepted": len(accepted),
+                                "zero_var_skip_rate": skipped / attempts if attempts else 0.0,
+                                "cf_rollouts": cf_samples}
+
+
+class RoleAdapters:
+    def __init__(self, model, mode):
+        self.model = model
+        self.current = ROLE_ADAPTERS if mode == "multi" else dict.fromkeys(ROLES, "adapter_shared")
+        names = set(self.current.values())
+        self.parameters = {name: tuple(p for key, p in model.named_parameters() if f".{name}." in key)
+                           for name in names}
+        if not all(self.parameters.values()):
+            raise ValueError("Missing trainable adapter parameters")
+
+    def activate(self, role, *, reference=False):
+        name = REFERENCE_ADAPTERS[role] if reference else self.current[role]
+        self.model.set_adapter(name)
+        # PEFT set_adapter itself can unfreeze an adapter, including a frozen reference.
+        for key, parameter in self.model.named_parameters():
+            parameter.requires_grad_(not reference and f".{name}." in key)
+
+    def trainable_parameters(self, roles=ROLES):
+        names = dict.fromkeys(self.current[role] for role in roles)
+        return [parameter for name in names for parameter in self.parameters[name]]
+
+
+def load_adapters(base, paths, settings):
+    from peft import PeftModel
+
+    mode = settings["adapter_mode"]
+    first = "coordinator" if mode == "multi" else settings["shared_init_role"]
+    first_name = ROLE_ADAPTERS[first] if mode == "multi" else "adapter_shared"
+    model = PeftModel.from_pretrained(base, paths[first], adapter_name=first_name, is_trainable=True)
+    if mode == "multi":
+        model.load_adapter(paths["searcher"], adapter_name=ROLE_ADAPTERS["searcher"], is_trainable=True)
+    for role in ROLES:
+        model.load_adapter(paths[role], adapter_name=REFERENCE_ADAPTERS[role], is_trainable=False)
+    if any(getattr(config, "lora_dropout", 0) != 0 for config in model.peft_config.values()):
+        raise ValueError("DAPO rollout parity requires zero adapter dropout")
+    return RoleAdapters(model, mode)
+
+
+def train_step(adapters, optimizer, samples, settings, device, pad_token_id):
+    optimizer.zero_grad(set_to_none=True)
+    mode = settings["loss_norm"]
+    denominator = sum(sum(s.trajectory.loss_mask) if mode == "token" else len(s.trajectory.turn_spans)
+                      for s in samples)
+    metrics = dict.fromkeys(("loss", "entropy", "kl_sft", "clip_frac", "logprob_diff_vllm_pt"), 0.0)
+    total_tokens = 0
+    for sample in samples:
+        trajectory = sample.trajectory
+        spans = trajectory.turn_spans
+        lengths = [end - start for start, end in spans]
+        scores = [trajectory.logprobs[i] for start, end in spans for i in range(start, end)]
+        expected = [i for start, end in spans for i in range(start, end)]
+        if (not expected or expected[0] == 0
+                or expected != [i for i, flag in enumerate(trajectory.loss_mask) if flag]
+                or any(value is None or not isfinite(value) for value in scores)):
+            raise ValueError("Trajectory mask, span or sampled logprob mismatch")
+        old = torch.tensor(scores, dtype=torch.float32, device=device)
+        batch = collate([{"input_ids": trajectory.input_ids, "loss_mask": trajectory.loss_mask}], pad_token_id)
+        batch = {key: value.to(device) for key, value in batch.items()}
+
+        if settings["kl_beta"]:
+            adapters.activate(trajectory.role, reference=True)
+            adapters.model.eval()
+            with torch.no_grad():
+                ref, _ = chunked_logprobs_entropy(*causal_assistant_states(adapters.model, batch),
+                                                  chunk_size=settings["chunk_size"])
+        adapters.activate(trajectory.role)
+        adapters.model.train()
+        new, entropy = chunked_logprobs_entropy(*causal_assistant_states(adapters.model, batch),
+                                                chunk_size=settings["chunk_size"])
+        objective, clipped = clipped_objective(new, old, sample.advantage, settings["eps_low"], settings["eps_high"])
+        kl = torch.zeros_like(new)
+        if settings["kl_beta"]:
+            delta = (ref - new).clamp(-20.0, 20.0)
+            kl = torch.expm1(delta) - delta
+        loss, _ = reduce_token_loss(-objective + settings["kl_beta"] * kl, lengths, mode)
+        # Backpropagate before switching adapters so recomputation uses the same adapter.
+        (loss / denominator).backward()
+        metrics["loss"] += loss.detach().item()
+        metrics["entropy"] += entropy.sum().item()
+        metrics["kl_sft"] += kl.detach().sum().item()
+        metrics["clip_frac"] += clipped.sum().item()
+        metrics["logprob_diff_vllm_pt"] += (new.detach() - old).abs().sum().item()
+        total_tokens += len(scores)
+
+    result = {key: value / (denominator if key == "loss" else total_tokens) for key, value in metrics.items()}
+    diff = result["logprob_diff_vllm_pt"]
+    if not isfinite(diff) or diff > settings["logprob_diff_limit"]:
+        optimizer.zero_grad(set_to_none=True)
+        raise RuntimeError(f"vLLM/PyTorch logprob mismatch ({diff:.6f}); update aborted")
+    if not all(isfinite(value) for value in result.values()):
+        raise RuntimeError("Nonfinite DAPO metric; update aborted")
+    # AdamW skips unused adapters because zero_grad used set_to_none=True.
+    torch.nn.utils.clip_grad_norm_(adapters.trainable_parameters(), settings["max_grad_norm"], error_if_nonfinite=True)
+    optimizer.step()
+    optimizer.zero_grad(set_to_none=True)
+    return result
+
+
+def adapter_ids(version, mode):
+    if mode == "shared":
+        return dict.fromkeys(ROLES, 2 * version + 1)
+    return {role: 2 * version + i for i, role in enumerate(ROLES, 1)}
+
+
+class AdapterSnapshots:
+    def __init__(self, root, adapters, request_factory):
+        self.root = root
+        self.adapters = adapters
+        self.request_factory = request_factory
+        self.previous = None
+
+    def save(self, directory):
+        directory.parent.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(dir=directory.parent) as staging:
+            path = Path(staging) / "adapters"
+            self.adapters.model.save_pretrained(path, selected_adapters=list(self.adapters.parameters),
+                                               safe_serialization=True)
+            path.rename(directory)
+        return directory
+
+    def prepare(self, version):
+        path = self.save(self.root / f"step_{version:06d}")
+        mode = "multi" if len(self.adapters.parameters) == 2 else "shared"
+        ids = adapter_ids(version, mode)
+        by_name = {}
+        for role, name in self.adapters.current.items():
+            if name not in by_name:
+                by_name[name] = self.request_factory(name, ids[role], str((path / name).resolve()))
+        return path, {role: by_name[name] for role, name in self.adapters.current.items()}
+
+    async def publish(self, snapshot, backend):
+        path, requests = snapshot
+        if self.previous:
+            old_path, old_requests = self.previous
+            for adapter_id in {request.lora_int_id for request in old_requests.values()}:
+                if not await backend.engine.remove_lora(adapter_id):
+                    raise RuntimeError(f"Failed to retire rollout adapter {adapter_id}")
+        unique = {request.lora_int_id: request for request in requests.values()}
+        for request in unique.values():
+            if not await backend.engine.add_lora(request):
+                raise RuntimeError(f"Failed to load rollout adapter {request.lora_int_id}")
+        backend.lora_requests = requests
+        if self.previous:
+            rmtree(self.previous[0])
+        self.previous = (path, requests)
+
+
+class MemoryBudget:
+    def __init__(self, device, settings):
+        self.device = device
+        self.cuda = device.type == "cuda"
+        self.guard_bytes = int(settings["sleep_vram_guard_gib"] * GIB)
+        self.limit = settings["vram_limit_gib"]
+        self.peak_gib = 0.0
+
+    def observe(self, external_bytes=None):
+        if self.cuda:
+            free, total = torch.cuda.mem_get_info(self.device)
+            used = total - free
+            if external_bytes is not None:
+                used = max(used, external_bytes + torch.cuda.max_memory_reserved(self.device))
+            self.peak_gib = max(self.peak_gib, used / GIB)
+            if used / GIB >= self.limit:
+                raise RuntimeError(f"VRAM budget exceeded: {used / GIB:.3f} GiB >= {self.limit:.3f} GiB")
+
+    def rollout_fraction(self, desired, parameters):
+        free, total = torch.cuda.mem_get_info(self.device)
+        adam_bytes = 2 * sum(p.numel() * p.element_size() for p in parameters)
+        used = total - free
+        # Reserve both lazy AdamW moments and headroom for CUDA context/allocator rounding.
+        remaining = min(free, int(self.limit * GIB) - used) - adam_bytes - GIB // 2
+        if remaining <= 0:
+            raise RuntimeError("VRAM budget leaves no room for the vLLM worker")
+        return min(desired, remaining / total)
+
+    @asynccontextmanager
+    async def training(self, backend):
+        await backend.sleep(level=1)
+        guard, external_bytes = None, None
+        try:
+            if self.cuda:
+                free, total = torch.cuda.mem_get_info(self.device)
+                external_bytes = max(0, total - free - torch.cuda.memory_reserved(self.device))
+                if (total - free + self.guard_bytes) / GIB >= self.limit:
+                    raise RuntimeError("CUDA sleep guard would exceed the VRAM budget")
+                torch.cuda.reset_peak_memory_stats(self.device)
+                if self.guard_bytes:
+                    guard = torch.empty(self.guard_bytes, dtype=torch.uint8, device=self.device)
+                self.observe()
+            yield
+        finally:
+            try:
+                if self.cuda:
+                    torch.cuda.synchronize(self.device)
+                    self.observe(external_bytes)
+            finally:
+                del guard
+                if self.cuda:
+                    torch.cuda.empty_cache()
+                await backend.wake_up()
+                self.observe()
+
+
+async def evaluate(harness_factory, rows, semaphore):
+    evaluations = await gather_rollouts(harness_factory, rows, count=1, semaphore=semaphore)
+    return {"eval_em": mean(em for _, em, _ in evaluations), "eval_token_f1": mean(f1 for _, _, f1 in evaluations),
+            "eval_answered_rate": mean(ep.termination_reason == "answered" for ep, _, _ in evaluations)}
+
+
+async def run_training(*, settings, adapters, backend, harness_factory, sampler, snapshots, output,
+                       device, pad_token_id, eval_rows=(), eval_factory=None, memory=None):
+    memory = memory if memory is not None else MemoryBudget(device, settings)
+    optimizer = torch.optim.AdamW(adapters.trainable_parameters(), lr=settings["learning_rate"], foreach=False)
+    composer = RewardComposer(RewardConfig(stage=settings["reward_stage"]))
+    semaphore = asyncio.Semaphore(settings["rollout_concurrency"])
+    rng = Random(settings["seed"])
+    output.mkdir(parents=True, exist_ok=True)
+    version = 0
+    await snapshots.publish(snapshots.prepare(version), backend)
+    with (output / "metrics.jsonl").open("x", encoding="utf-8", buffering=1) as log:
+        for index in range(settings["max_steps"]):
+            started = perf_counter()
+            memory.peak_gib = 0.0
+            memory.observe()
+            roles = active_roles(settings, index)
+            groups, samples, stats = await collect_groups(
+                sampler, harness_factory, composer, settings, roles, semaphore, rng,
+            )
+            memory.observe()
+            metrics = dict.fromkeys(("mean_reward", "em", "token_f1", "entropy", "kl_sft", "clip_frac",
+                                     "logprob_diff_vllm_pt", "loss"))
+            step = index + 1
+            if groups:
+                flat = [rollout for group in groups for rollout in group]
+                metrics.update(mean_reward=mean(row.reward.coordinator for row in flat),
+                               em=mean(row.em for row in flat), token_f1=mean(row.f1 for row in flat))
+                async with memory.training(backend):
+                    metrics.update(train_step(adapters, optimizer, samples, settings, device, pad_token_id))
+                    version += 1
+                    next_snapshot = snapshots.prepare(version)
+                await snapshots.publish(next_snapshot, backend)
+                if settings["save_every_steps"] and version % settings["save_every_steps"] == 0:
+                    snapshots.save(output / "checkpoints" / f"step_{version:06d}")
+            if eval_rows and eval_factory and settings["eval_every_steps"] and step % settings["eval_every_steps"] == 0:
+                metrics.update(await evaluate(eval_factory, eval_rows, semaphore))
+            memory.observe()
+            record = {**metrics, **stats, "step": step, "optimizer_steps": version,
+                      "step_skipped": not groups, "active_roles": roles, "adapter_ids": {
+                          role: request.lora_int_id for role, request in backend.lora_requests.items()
+                      }, "peak_vram_gib": memory.peak_gib, "step_sec": perf_counter() - started}
+            log.write(json.dumps(record, allow_nan=False) + "\n")
+            print(json.dumps(record, allow_nan=False), flush=True)
+    if version and (not settings["save_every_steps"] or version % settings["save_every_steps"] != 0):
+        snapshots.save(output / "checkpoints" / f"step_{version:06d}")
+    return version
+
+
+def validate_settings(settings):
+    for key, choices in (("adapter_mode", ("multi", "shared")), ("loss_norm", ("token", "turn")),
+                         ("update_schedule", ("sync", "alternating")), ("shared_init_role", ROLES)):
+        if settings[key] not in choices:
+            raise ValueError(f"Invalid {key}: {settings[key]}")
+    RewardConfig(stage=settings["reward_stage"])
+    for key in ("alternating_interval", "questions_per_step", "dynamic_sampling_max_resample_factor",
+                "cf_rollouts", "rollout_concurrency", "chunk_size", "max_steps", "eval_limit"):
+        if type(settings[key]) is not int or settings[key] < 1:
+            raise ValueError(f"{key} must be a positive integer")
+    if settings["chunk_size"] > 128:
+        raise ValueError("chunk_size must be at most 128 to bound vocabulary projection memory")
+    if type(settings["group_size"]) is not int or settings["group_size"] < 2:
+        raise ValueError("group_size must be at least 2")
+    for key in ("eval_every_steps", "save_every_steps"):
+        if type(settings[key]) is not int or settings[key] < 0:
+            raise ValueError(f"{key} must be a nonnegative integer")
+    for key in ("kl_beta", "sleep_vram_guard_gib", "eps_high"):
+        if not isfinite(settings[key]) or settings[key] < 0:
+            raise ValueError(f"{key} must be finite and nonnegative")
+    for key in ("learning_rate", "max_grad_norm", "vram_limit_gib", "logprob_diff_limit"):
+        if not isfinite(settings[key]) or settings[key] <= 0:
+            raise ValueError(f"{key} must be finite and positive")
+    if not 0 <= settings["eps_low"] < 1 or not 0 <= settings["cf_prob"] <= 1:
+        raise ValueError("Invalid eps_low or cf_prob")
+    if not 0 < settings["vllm_gpu_memory_utilization"] < 1 or settings["vram_limit_gib"] > 42.0:
+        raise ValueError("Invalid rollout utilization or VRAM budget above 42 GiB")
+    weights = settings["hop_weights"]
+    if set(weights) != {2, 3, 4} or any(not isfinite(w) or w < 0 for w in weights.values()) or not any(weights.values()):
+        raise ValueError("hop_weights needs finite nonnegative weights for 2, 3 and 4 hops")
+
+
+def read_jsonl(path):
+    with path.open(encoding="utf-8") as stream:
+        return [json.loads(line) for line in stream if line.strip()]
+
+
+async def run(args):
+    from transformers import AutoModelForCausalLM, set_seed
+    from vllm.lora.request import LoRARequest
+
+    settings = yaml.safe_load(args.config.read_text(encoding="utf-8"))
+    if args.max_steps is not None:
+        settings["max_steps"] = args.max_steps
+    validate_settings(settings)
+    project = load_config(args.base_config)
+    paths = {"coordinator": args.coord_sft, "searcher": args.search_sft}
+    for path in paths.values():
+        if not (path / "adapter_config.json").is_file():
+            raise ValueError(f"Stage 1 adapter missing at {path}")
+    if args.output_dir.exists() and any(args.output_dir.iterdir()):
+        raise FileExistsError(f"Output directory must be empty: {args.output_dir}")
+    train_rows = [] if args.preflight_only else read_jsonl(args.train_split)
+    eval_rows = []
+    if not args.preflight_only and settings["eval_every_steps"]:
+        eval_data = read_jsonl(args.eval_split)
+        eval_rows = balanced_sample(eval_data, min(len(eval_data), settings["eval_limit"]), settings["seed"])
+
+    device = torch.device("cuda:0")
+    if not torch.cuda.is_bf16_supported(including_emulation=False):
+        raise RuntimeError("MARL DAPO requires hardware bf16")
+    set_seed(settings["seed"])
+    tokenizer = load_tokenizer(project, mock=False)
+    base = AutoModelForCausalLM.from_pretrained(
+        project["model_name_or_path"], local_files_only=True, dtype=torch.bfloat16, attn_implementation="sdpa",
+    )
+    base.config.use_cache = False
+    base.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+    adapters = load_adapters(base, paths, settings)
+    adapters.model.to(device)
+    memory = MemoryBudget(device, settings)
+    memory.observe()
+    fraction = memory.rollout_fraction(settings["vllm_gpu_memory_utilization"], adapters.trainable_parameters())
+    print(f"vllm_gpu_memory_utilization={fraction:.5f}", flush=True)
+    project["vllm"]["gpu_memory_utilization"] = fraction
+    eos_ids = tokenizer.encode(EOS_TOKEN, add_special_tokens=False)
+    if eos_ids != [151643]:
+        raise ValueError("Phase 4 requires the Qwen3 native EOS token 151643")
+    project["vllm"]["stop_token_ids"] = eos_ids
+    backend = VLLMPolicyBackend.from_config(project, seed=settings["seed"])
+    try:
+        memory.observe()
+        if args.preflight_only:
+            for _ in range(3):
+                async with memory.training(backend):
+                    pass
+            print(json.dumps({"preflight_cycles": 3, "peak_vram_gib": memory.peak_gib}), flush=True)
+            return
+        retriever = build_retriever(project, tokenizer)
+        rng = Random(settings["seed"])
+
+        def harness(temperature, top_p=1.0):
+            policy = backend.with_sampling(temperature=temperature, top_p=top_p, seed=rng.randrange(2**31))
+            return TwoAgentHarness(tokenizer, policy, retriever, **project["harness"])
+
+        args.output_dir.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(dir=args.output_dir, prefix=".rollout-") as temp:
+            snapshots = AdapterSnapshots(Path(temp), adapters, LoRARequest)
+            sampler = HopSampler(train_rows, settings["hop_weights"], settings["seed"])
+            rollout_temp = settings.get("rollout_temperature", 0.8)
+            rollout_top_p = settings.get("rollout_top_p", 0.95)
+            await run_training(
+                settings=settings, adapters=adapters, backend=backend,
+                harness_factory=lambda: harness(rollout_temp, rollout_top_p),
+                sampler=sampler, snapshots=snapshots, output=args.output_dir, device=device,
+                pad_token_id=tokenizer.pad_token_id or 0, eval_rows=eval_rows, eval_factory=lambda: harness(0.0, 1.0),
+                memory=memory,
+            )
+    finally:
+        backend.shutdown()
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", type=Path, default=ROOT / "configs/dapo_marl.yaml")
+    parser.add_argument("--base-config", type=Path, default=ROOT / "configs/base_qwen3_8b.yaml")
+    parser.add_argument("--train-split", type=Path, default=ROOT / "data/splits/split_b_rl.jsonl")
+    parser.add_argument("--eval-split", type=Path, default=ROOT / "data/splits/split_d_eval.jsonl")
+    stage1 = ROOT / "outputs/checkpoints/stage1_sft_v2_eos"
+    parser.add_argument("--coord-sft", type=Path, default=stage1 / "adapter_coord")
+    parser.add_argument("--search-sft", type=Path, default=stage1 / "adapter_search")
+    parser.add_argument("--output-dir", type=Path, default=ROOT / "outputs/phase4b_dapo")
+    parser.add_argument("--max-steps", type=int)
+    parser.add_argument("--preflight-only", action="store_true")
+    asyncio.run(run(parser.parse_args()))

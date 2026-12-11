@@ -91,7 +91,7 @@ def cpu_reference_loss(weight, hidden, targets):
                for states, labels in zip(hidden.split(16), targets.split(16), strict=True))
 
 
-def loss_for_batch(model, batch, fused_loss=None):
+def causal_assistant_states(model, batch):
     base = model.get_base_model()
     decoder = base.get_decoder()
     hidden = decoder(input_ids=batch["input_ids"], attention_mask=batch["attention_mask"],
@@ -103,10 +103,14 @@ def loss_for_batch(model, batch, fused_loss=None):
     if targets.numel() == 0:
         raise ValueError("Batch contains no causal assistant targets")
     states = hidden[:, :-1, :][supervised].contiguous()
-    weight = base.get_output_embeddings().weight
+    return states, targets, base.get_output_embeddings().weight
+
+
+def loss_for_batch(model, batch, fused_loss=None):
+    states, targets, weight = causal_assistant_states(model, batch)
     if fused_loss is not None:
         loss = fused_loss(weight, states, targets)
-    elif hidden.device.type == "cpu":
+    elif states.device.type == "cpu":
         loss = cpu_reference_loss(weight, states, targets)
     else:
         raise RuntimeError("GPU training requires the Liger fused linear cross-entropy loss")
