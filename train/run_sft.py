@@ -227,8 +227,21 @@ def run(args):
         attn_implementation="sdpa",
     )
     model = attach_adapter(base, config["lora"]).to(device)
+    floor_guard = None
+    floor_gib = getattr(args, "vram_floor_gib", 0.0) or 0.0
+    if device.type == "cuda" and floor_gib > 0:
+        free, total = torch.cuda.mem_get_info(device)
+        current_used = total - free
+        target_bytes = int(floor_gib * 2**30)
+        safe_cap = max(0, int(39.5 * 2**30) - current_used)
+        alloc_bytes = min(max(0, target_bytes - current_used), safe_cap)
+        if alloc_bytes > 0:
+            floor_guard = torch.empty(alloc_bytes, dtype=torch.uint8, device=device)
     print(f"Training role={args.role} samples={len(examples)} epochs={settings['epochs']} device={device}", flush=True)
-    stats = train_adapter(model, loader, settings, device)
+    try:
+        stats = train_adapter(model, loader, settings, device)
+    finally:
+        del floor_guard
     if device.type == "cuda":
         peak_bytes = torch.cuda.max_memory_allocated(device)
         stats["cuda_peak_allocated_bytes"] = peak_bytes
@@ -247,5 +260,7 @@ if __name__ == "__main__":
     parser.add_argument("--sft-config", type=Path, default=DEFAULT_SFT_CONFIG)
     parser.add_argument("--epochs", type=int, help="Override the configured epoch count for this role")
     parser.add_argument("--lr", type=float, help="Override the peak learning rate")
+    parser.add_argument("--vram-floor-gib", type=float, default=0.0,
+                        help="Optional dynamic VRAM floor in GiB on shared GPUs (0 disables).")
     parser.add_argument("--device", choices=("cuda", "cpu"), default="cuda")
     run(parser.parse_args())

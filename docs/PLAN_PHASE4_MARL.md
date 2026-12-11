@@ -21,12 +21,12 @@
 * **思辨结论**：`disable_adapter()` 退回到的是**纯 `Qwen3-8B-Base`**（0-shot 协议崩溃、不认识 `<reason>` 与 `<delegate>`）。若把 Stage 2 策略向纯 Base 拉回，KL 惩罚会直接把模型拉向协议退化！
 * **修正方案**：在同一个 `PeftModel` 实例内，额外挂载一份**冻结只读的 Stage 1 SFT LoRA** 命名为 `"sft_ref"`（仅占 **~334 MB 显存**，仍共享同一份 15.6 GiB 基座，零额外 Base 显存开销）。计算 KL 时切换 `model.set_adapter("sft_ref")` 跑 `torch.no_grad()` 前向，再切回训练 Adapter——实现**精确的 $\text{KL}(\pi_\theta \| \pi_{\text{SFT}})$ 锚定**。
 
-### 1.2 单卡 48GB 显存常驻架构、Multi-LoRA 热重载与防抢占机制（ADR-7 延续）
-* **双态显存常驻账（零 PyTorch CPU 卸载，防压垮宿主内存、防共享 GPU 被抢占）**：
-  * **PyTorch 训练基座永久常驻 CUDA**：`Qwen3-8B-Base`（15.6 GiB）+ 双角色训练 LoRA + 冻结 `"sft_ref"` LoRA + AdamW 状态合计 **`~17.0 GiB`**，整个训练周期**绝不卸载到 CPU**（Phase 3B 实测 Liger + 梯度检查点反向峰值仅在基座上额外增加 ~2.1 GiB，训练峰值约 `~20.5 GiB`）。
-  * **Rollout 期（vLLM 唤醒）**：同一进程内启动 `vLLM`（`gpu_memory_utilization=0.52`，约 **`~25.0 GiB`** = 15.6G 权重 + ~8.5G KV Cache ≈ 60k tokens，支撑 12–16 路并发），总显存 **`~42.0 GiB`**（保留 6 GiB 安全余量）。
-  * **Train 期（vLLM 休眠）**：执行 `await vllm.sleep(level=1)`（vLLM 仅向宿主机卸载 ~24 GiB RAM，远低于 118 GiB 上限），PyTorch 原地反传占用 `~20.5 GiB`；并支持可选 `sleep_vram_guard_gib`（默认 `8–10 GiB`，在 `sleep` 后申请、`wake_up` 前释放），使 **`nvidia-smi` 全程显存水位始终维持在 `30–42 GiB`**，彻底杜绝空窗期被同机其他任务挤掉。
-  * **前置实测门控**：Phase 4B 动手写完整循环前，先跑 30 秒单卡实测验证“PyTorch 常驻 17 GiB + vLLM `0.52` 共驻及多轮 `sleep ↔ wake_up`”无分配器冲突。
+### 1.2 单卡 48GB 显存常驻架构、动态底线与单进程多实验串跑（ADR-7 延续）
+* **双态显存常驻账（经 4090 实测标定，全程维持 `36.5–40.5 GiB` 水位、严格 `< 42.0 GiB`）**：
+  * **PyTorch 训练基座永久常驻 CUDA**：`Qwen3-8B-Base`（15.6 GiB）+ 双角色训练 LoRA + 冻结 `"sft_ref"` LoRA + AdamW 状态合计 **`~17.6 GiB`**，整个训练周期绝不卸载到 CPU。
+  * **Rollout / Eval 期（vLLM 唤醒）**：共驻 `vLLM` 设为 **`vllm_gpu_memory_utilization=0.42`、`rollout_concurrency=8`**（约 `20.0 GiB` 权重/KV Cache + `~2.4 GiB` Punica LoRA 上下文），总水位 **`~40.0 GiB`**（无需额外占位，已高于目标底线）。
+  * **Train 期（vLLM 休眠）**：`await vllm.sleep(level=1)` 后，按动态底线 **`target_vram_floor_gib: 36.5`** 自动计算差额 $\max(0,\; 36.5 - \text{current\_used})$（约 `~18 GiB`）并申请临时占位张量（安全帽封顶于 `limit - 2.5 GiB`），叠加 `~3.0 GiB` 反传峰值后总水位稳在 **`36.5–39.5 GiB`**，反传结束释放占位张量并在下一毫秒 `wake_up()`（实测 `0.71s`）。
+  * **跨实验零空窗串跑（`--runs`）**：`run_dapo_marl.py` 支持单进程多实验队列（`--runs r0.yaml:out_r0 r1.yaml:out_r1 ...`），实验间不退出进程、不释放 PyTorch/vLLM 引擎，直接调用 `adapters.reset_from_reference()` 原地从冻结 `"sft_ref_*"` 重置可训练 LoRA 权重并递增 `lora_int_id`，彻底消除跨实验显存归零空窗；`run_sft.py` 同步支持 `--vram-floor-gib 36.5`。
 * **vLLM Multi-LoRA 热重载陷阱拦截**：
   * `vLLM 0.10.1.1` 会按 `lora_int_id` 缓存已加载的 LoRA 权重；如果原地覆盖磁盘文件并复用旧 `lora_int_id`，vLLM 会静默使用旧权重导致 RL 假训练！
   * **硬约束**：每完成 1 步 DAPO 参数更新，将最新 `adapter_coord` / `adapter_search` 导出到步数隔离目录（如 `step_0001/`，定期清理旧步数目录），并向 `LoRARequest` 传入**单调递增的 `lora_int_id`**（如 `coord: 2*step+1`, `search: 2*step+2`），确保每次 Rollout 100% 采样自最新策略。

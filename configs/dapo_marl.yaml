@@ -13,11 +13,12 @@ dynamic_sampling_max_resample_factor: 3
 hop_weights: {2: 0.4, 3: 0.4, 4: 0.2}
 cf_prob: 0.25
 cf_rollouts: 4
-rollout_concurrency: 16
+rollout_concurrency: 8
 rollout_temperature: 0.8
 rollout_top_p: 0.95
-vllm_gpu_memory_utilization: 0.52
-sleep_vram_guard_gib: 8.0
+vllm_gpu_memory_utilization: 0.42
+target_vram_floor_gib: 36.5
+sleep_vram_guard_gib: 0.0
 vram_limit_gib: 42.0
 logprob_diff_limit: 0.10
 chunk_size: 128

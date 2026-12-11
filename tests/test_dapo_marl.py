@@ -328,7 +328,7 @@ def test_cuda_guard_lifecycle_with_cpu_stubs(monkeypatch):
     monkeypatch.setattr(torch.cuda, "empty_cache", lambda: events.append("trim"))
 
     def allocate(size, **kwargs):
-        assert size == 8 * dapo.GIB and kwargs["device"].type == "cuda"
+        assert size == int(16.5 * dapo.GIB) and kwargs["device"].type == "cuda"
         events.append("guard")
         return Guard()
 
@@ -344,3 +344,36 @@ def test_cuda_guard_lifecycle_with_cpu_stubs(monkeypatch):
         asyncio.run(failure())
     assert events == ["sleep", "guard", "update", "release", "trim", "wake"]
     assert budget.peak_gib == 28
+
+
+def test_dynamic_vram_floor_and_reset_from_reference(tmp_path, monkeypatch):
+    cfg = settings(target_vram_floor_gib=36.5, sleep_vram_guard_gib=0.0, vram_limit_gib=42.0)
+    budget = dapo.MemoryBudget(torch.device("cuda"), cfg)
+    assert budget._sleep_guard_bytes(int(18.5 * dapo.GIB)) == int(18.0 * dapo.GIB)
+    assert budget._sleep_guard_bytes(int(40.0 * dapo.GIB)) == 0
+    # Respects limit - 2.5 GiB safety cap even if target_vram_floor_gib is higher.
+    high_cfg = settings(target_vram_floor_gib=41.0, sleep_vram_guard_gib=0.0, vram_limit_gib=42.0)
+    high_budget = dapo.MemoryBudget(torch.device("cuda"), high_cfg)
+    assert high_budget._sleep_guard_bytes(int(18.5 * dapo.GIB)) == int(21.0 * dapo.GIB)
+
+    # Verify reset_from_reference restores mutated trainable adapters from frozen sft_ref.
+    adapters = make_adapters(tmp_path, "multi")
+    with torch.no_grad():
+        for param in adapters.trainable_parameters():
+            param.add_(5.0)
+    copied = adapters.reset_from_reference()
+    assert copied > 0
+    named = dict(adapters.model.named_parameters())
+    for role, target in dapo.ROLE_ADAPTERS.items():
+        ref = dapo.REFERENCE_ADAPTERS[role]
+        for key, param in named.items():
+            if f".{target}." in key:
+                assert torch.equal(param, named[key.replace(f".{target}.", f".{ref}.")])
+
+    # Verify --runs parser.
+    parsed = dapo.parse_run_specs(SimpleNamespace(
+        runs=["configs/r0.yaml:outputs/r0", "configs/r1.yaml:outputs/r1"],
+        config=Path("configs/dapo_marl.yaml"), output_dir=Path("outputs/default"),
+    ))
+    assert parsed == [(Path("configs/r0.yaml"), Path("outputs/r0")),
+                      (Path("configs/r1.yaml"), Path("outputs/r1"))]

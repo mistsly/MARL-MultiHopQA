@@ -240,6 +240,31 @@ class RoleAdapters:
         names = dict.fromkeys(self.current[role] for role in roles)
         return [parameter for name in names for parameter in self.parameters[name]]
 
+    def reset_from_reference(self, shared_init_role="coordinator"):
+        """Reset trainable LoRA weights in-place from frozen Stage 1 SFT reference adapters."""
+        named = dict(self.model.named_parameters())
+        copied = 0
+        seen = set()
+        for role in ROLES:
+            target_name = self.current[role]
+            if target_name in seen:
+                continue
+            seen.add(target_name)
+            ref_role = role if target_name in ROLE_ADAPTERS.values() else shared_init_role
+            ref_name = REFERENCE_ADAPTERS[ref_role]
+            with torch.no_grad():
+                for key, param in named.items():
+                    marker = f".{target_name}."
+                    if marker in key:
+                        ref_key = key.replace(marker, f".{ref_name}.")
+                        if ref_key not in named:
+                            raise KeyError(f"Missing reference parameter {ref_key} for {key}")
+                        param.copy_(named[ref_key])
+                        copied += 1
+        if copied == 0:
+            raise ValueError("No trainable adapter parameters were reset from reference")
+        return copied
+
 
 def load_adapters(base, paths, settings):
     from peft import PeftModel
@@ -370,7 +395,8 @@ class MemoryBudget:
     def __init__(self, device, settings):
         self.device = device
         self.cuda = device.type == "cuda"
-        self.guard_bytes = int(settings["sleep_vram_guard_gib"] * GIB)
+        self.floor_bytes = int(settings.get("target_vram_floor_gib", 0.0) * GIB)
+        self.guard_bytes = int(settings.get("sleep_vram_guard_gib", 0.0) * GIB)
         self.limit = settings["vram_limit_gib"]
         self.peak_gib = 0.0
 
@@ -394,6 +420,13 @@ class MemoryBudget:
             raise RuntimeError("VRAM budget leaves no room for the vLLM worker")
         return min(desired, remaining / total)
 
+    def _sleep_guard_bytes(self, current_used):
+        if self.floor_bytes > 0:
+            # Dynamically top up to target_vram_floor_gib while leaving >= 2.5 GiB headroom for backward.
+            safe_cap = max(0, int((self.limit - 2.5) * GIB) - current_used)
+            return min(max(0, self.floor_bytes - current_used), safe_cap)
+        return self.guard_bytes
+
     @asynccontextmanager
     async def training(self, backend):
         await backend.sleep(level=1)
@@ -401,12 +434,14 @@ class MemoryBudget:
         try:
             if self.cuda:
                 free, total = torch.cuda.mem_get_info(self.device)
-                external_bytes = max(0, total - free - torch.cuda.memory_reserved(self.device))
-                if (total - free + self.guard_bytes) / GIB >= self.limit:
+                current_used = total - free
+                external_bytes = max(0, current_used - torch.cuda.memory_reserved(self.device))
+                alloc_bytes = self._sleep_guard_bytes(current_used)
+                if (current_used + alloc_bytes) / GIB >= self.limit:
                     raise RuntimeError("CUDA sleep guard would exceed the VRAM budget")
                 torch.cuda.reset_peak_memory_stats(self.device)
-                if self.guard_bytes:
-                    guard = torch.empty(self.guard_bytes, dtype=torch.uint8, device=self.device)
+                if alloc_bytes > 0:
+                    guard = torch.empty(alloc_bytes, dtype=torch.uint8, device=self.device)
                 self.observe()
             yield
         finally:
@@ -429,14 +464,14 @@ async def evaluate(harness_factory, rows, semaphore):
 
 
 async def run_training(*, settings, adapters, backend, harness_factory, sampler, snapshots, output,
-                       device, pad_token_id, eval_rows=(), eval_factory=None, memory=None):
+                       device, pad_token_id, eval_rows=(), eval_factory=None, memory=None, initial_version=0):
     memory = memory if memory is not None else MemoryBudget(device, settings)
     optimizer = torch.optim.AdamW(adapters.trainable_parameters(), lr=settings["learning_rate"], foreach=False)
     composer = RewardComposer(RewardConfig(stage=settings["reward_stage"]))
     semaphore = asyncio.Semaphore(settings["rollout_concurrency"])
     rng = Random(settings["seed"])
     output.mkdir(parents=True, exist_ok=True)
-    version = 0
+    version = initial_version
     await snapshots.publish(snapshots.prepare(version), backend)
     with (output / "metrics.jsonl").open("x", encoding="utf-8", buffering=1) as log:
         for index in range(settings["max_steps"]):
@@ -493,8 +528,12 @@ def validate_settings(settings):
     for key in ("eval_every_steps", "save_every_steps"):
         if type(settings[key]) is not int or settings[key] < 0:
             raise ValueError(f"{key} must be a nonnegative integer")
-    for key in ("kl_beta", "sleep_vram_guard_gib", "eps_high"):
+    for key in ("kl_beta", "eps_high"):
         if not isfinite(settings[key]) or settings[key] < 0:
+            raise ValueError(f"{key} must be finite and nonnegative")
+    for key in ("sleep_vram_guard_gib", "target_vram_floor_gib"):
+        value = settings.get(key, 0.0)
+        if not isfinite(value) or value < 0:
             raise ValueError(f"{key} must be finite and nonnegative")
     for key in ("learning_rate", "max_grad_norm", "vram_limit_gib", "logprob_diff_limit"):
         if not isfinite(settings[key]) or settings[key] <= 0:
@@ -513,49 +552,65 @@ def read_jsonl(path):
         return [json.loads(line) for line in stream if line.strip()]
 
 
+def parse_run_specs(args):
+    if args.runs:
+        specs = []
+        for item in args.runs:
+            cfg_str, sep, out_str = item.partition(":")
+            if not sep or not cfg_str or not out_str:
+                raise ValueError(f"Invalid --runs entry {item!r}; expected CONFIG_PATH:OUTPUT_DIR")
+            specs.append((Path(cfg_str), Path(out_str)))
+        return specs
+    return [(args.config, args.output_dir)]
+
+
 async def run(args):
     from transformers import AutoModelForCausalLM, set_seed
     from vllm.lora.request import LoRARequest
 
-    settings = yaml.safe_load(args.config.read_text(encoding="utf-8"))
-    if args.max_steps is not None:
-        settings["max_steps"] = args.max_steps
-    validate_settings(settings)
+    run_specs = parse_run_specs(args)
+    loaded_runs = []
+    for cfg_path, out_dir in run_specs:
+        settings = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+        if args.max_steps is not None:
+            settings["max_steps"] = args.max_steps
+        validate_settings(settings)
+        if out_dir.exists() and any(out_dir.iterdir()):
+            raise FileExistsError(f"Output directory must be empty: {out_dir}")
+        loaded_runs.append((settings, out_dir))
+    first_settings = loaded_runs[0][0]
+    if any(s["adapter_mode"] != first_settings["adapter_mode"] for s, _ in loaded_runs):
+        raise ValueError("Multi-run queue requires identical adapter_mode across queued runs")
     project = load_config(args.base_config)
     paths = {"coordinator": args.coord_sft, "searcher": args.search_sft}
     for path in paths.values():
         if not (path / "adapter_config.json").is_file():
             raise ValueError(f"Stage 1 adapter missing at {path}")
-    if args.output_dir.exists() and any(args.output_dir.iterdir()):
-        raise FileExistsError(f"Output directory must be empty: {args.output_dir}")
     train_rows = [] if args.preflight_only else read_jsonl(args.train_split)
-    eval_rows = []
-    if not args.preflight_only and settings["eval_every_steps"]:
-        eval_data = read_jsonl(args.eval_split)
-        eval_rows = balanced_sample(eval_data, min(len(eval_data), settings["eval_limit"]), settings["seed"])
+    eval_data = [] if args.preflight_only else read_jsonl(args.eval_split)
 
     device = torch.device("cuda:0")
     if not torch.cuda.is_bf16_supported(including_emulation=False):
         raise RuntimeError("MARL DAPO requires hardware bf16")
-    set_seed(settings["seed"])
+    set_seed(first_settings["seed"])
     tokenizer = load_tokenizer(project, mock=False)
     base = AutoModelForCausalLM.from_pretrained(
         project["model_name_or_path"], local_files_only=True, dtype=torch.bfloat16, attn_implementation="sdpa",
     )
     base.config.use_cache = False
     base.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
-    adapters = load_adapters(base, paths, settings)
+    adapters = load_adapters(base, paths, first_settings)
     adapters.model.to(device)
-    memory = MemoryBudget(device, settings)
+    memory = MemoryBudget(device, first_settings)
     memory.observe()
-    fraction = memory.rollout_fraction(settings["vllm_gpu_memory_utilization"], adapters.trainable_parameters())
+    fraction = memory.rollout_fraction(first_settings["vllm_gpu_memory_utilization"], adapters.trainable_parameters())
     print(f"vllm_gpu_memory_utilization={fraction:.5f}", flush=True)
     project["vllm"]["gpu_memory_utilization"] = fraction
     eos_ids = tokenizer.encode(EOS_TOKEN, add_special_tokens=False)
     if eos_ids != [151643]:
         raise ValueError("Phase 4 requires the Qwen3 native EOS token 151643")
     project["vllm"]["stop_token_ids"] = eos_ids
-    backend = VLLMPolicyBackend.from_config(project, seed=settings["seed"])
+    backend = VLLMPolicyBackend.from_config(project, seed=first_settings["seed"])
     try:
         memory.observe()
         if args.preflight_only:
@@ -565,25 +620,38 @@ async def run(args):
             print(json.dumps({"preflight_cycles": 3, "peak_vram_gib": memory.peak_gib}), flush=True)
             return
         retriever = build_retriever(project, tokenizer)
-        rng = Random(settings["seed"])
-
-        def harness(temperature, top_p=1.0):
-            policy = backend.with_sampling(temperature=temperature, top_p=top_p, seed=rng.randrange(2**31))
-            return TwoAgentHarness(tokenizer, policy, retriever, **project["harness"])
-
-        args.output_dir.mkdir(parents=True, exist_ok=True)
-        with TemporaryDirectory(dir=args.output_dir, prefix=".rollout-") as temp:
-            snapshots = AdapterSnapshots(Path(temp), adapters, LoRARequest)
-            sampler = HopSampler(train_rows, settings["hop_weights"], settings["seed"])
-            rollout_temp = settings.get("rollout_temperature", 0.8)
-            rollout_top_p = settings.get("rollout_top_p", 0.95)
-            await run_training(
-                settings=settings, adapters=adapters, backend=backend,
-                harness_factory=lambda: harness(rollout_temp, rollout_top_p),
-                sampler=sampler, snapshots=snapshots, output=args.output_dir, device=device,
-                pad_token_id=tokenizer.pad_token_id or 0, eval_rows=eval_rows, eval_factory=lambda: harness(0.0, 1.0),
-                memory=memory,
+        version = 0
+        for run_idx, (settings, out_dir) in enumerate(loaded_runs):
+            if run_idx > 0:
+                adapters.reset_from_reference(shared_init_role=settings["shared_init_role"])
+                version += 1
+            set_seed(settings["seed"])
+            rng = Random(settings["seed"])
+            eval_rows = (
+                balanced_sample(eval_data, min(len(eval_data), settings["eval_limit"]), settings["seed"])
+                if settings["eval_every_steps"] else []
             )
+            memory = MemoryBudget(device, settings)
+
+            def harness(temperature, top_p=1.0, _rng=rng):
+                policy = backend.with_sampling(temperature=temperature, top_p=top_p, seed=_rng.randrange(2**31))
+                return TwoAgentHarness(tokenizer, policy, retriever, **project["harness"])
+
+            out_dir.mkdir(parents=True, exist_ok=True)
+            with TemporaryDirectory(dir=out_dir, prefix=".rollout-") as temp:
+                snapshots = AdapterSnapshots(Path(temp), adapters, LoRARequest)
+                sampler = HopSampler(train_rows, settings["hop_weights"], settings["seed"])
+                rollout_temp = settings.get("rollout_temperature", 0.8)
+                rollout_top_p = settings.get("rollout_top_p", 0.95)
+                print(f"=== Starting queued run {run_idx + 1}/{len(loaded_runs)}: stage={settings['reward_stage']} out={out_dir} ===", flush=True)
+                version = await run_training(
+                    settings=settings, adapters=adapters, backend=backend,
+                    harness_factory=lambda t=rollout_temp, p=rollout_top_p: harness(t, p),
+                    sampler=sampler, snapshots=snapshots, output=out_dir, device=device,
+                    pad_token_id=tokenizer.pad_token_id or 0, eval_rows=eval_rows,
+                    eval_factory=lambda: harness(0.0, 1.0),
+                    memory=memory, initial_version=version,
+                )
     finally:
         backend.shutdown()
 
@@ -598,6 +666,8 @@ if __name__ == "__main__":
     parser.add_argument("--coord-sft", type=Path, default=stage1 / "adapter_coord")
     parser.add_argument("--search-sft", type=Path, default=stage1 / "adapter_search")
     parser.add_argument("--output-dir", type=Path, default=ROOT / "outputs/phase4b_dapo")
+    parser.add_argument("--runs", nargs="+",
+                        help="Optional multi-run queue in CONFIG_PATH:OUTPUT_DIR format sharing one resident GPU session.")
     parser.add_argument("--max-steps", type=int)
     parser.add_argument("--preflight-only", action="store_true")
     asyncio.run(run(parser.parse_args()))
