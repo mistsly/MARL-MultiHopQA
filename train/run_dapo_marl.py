@@ -189,7 +189,7 @@ async def collect_groups(sampler, harness_factory, composer, settings, roles, se
     group_size = settings["group_size"]
     budget = wanted * settings["dynamic_sampling_max_resample_factor"]
     accepted, training, excluded = [], [], set()
-    attempts = skipped = cf_samples = 0
+    attempts = skipped = skipped_all_zero = skipped_all_win = cf_samples = 0
     while len(accepted) < wanted and attempts < budget:
         proposed = []
         for _ in range(min(wanted - len(accepted), budget - attempts)):
@@ -211,11 +211,17 @@ async def collect_groups(sampler, harness_factory, composer, settings, roles, se
             samples = [sample for sample in group_samples(rollouts) if sample.trajectory.role in roles]
             if not any(sample.advantage for sample in samples):
                 skipped += 1
+                if all(r.em == 0.0 for r in rollouts):
+                    skipped_all_zero += 1
+                elif all(r.em == 1.0 for r in rollouts):
+                    skipped_all_win += 1
                 continue
             accepted.append(rollouts)
             training.extend(samples)
     return accepted, training, {"groups_attempted": attempts, "groups_accepted": len(accepted),
                                 "zero_var_skip_rate": skipped / attempts if attempts else 0.0,
+                                "all_zero_group_rate": skipped_all_zero / attempts if attempts else 0.0,
+                                "all_win_group_rate": skipped_all_win / attempts if attempts else 0.0,
                                 "cf_rollouts": cf_samples}
 
 
@@ -288,6 +294,7 @@ def train_step(adapters, optimizer, samples, settings, device, pad_token_id):
     denominator = sum(sum(s.trajectory.loss_mask) if mode == "token" else len(s.trajectory.turn_spans)
                       for s in samples)
     metrics = dict.fromkeys(("loss", "entropy", "kl_sft", "clip_frac", "logprob_diff_vllm_pt"), 0.0)
+    role_metrics = {role: dict.fromkeys(("entropy", "kl_sft", "clip_frac", "tokens"), 0.0) for role in ROLES}
     total_tokens = 0
     for sample in samples:
         trajectory = sample.trajectory
@@ -321,11 +328,19 @@ def train_step(adapters, optimizer, samples, settings, device, pad_token_id):
         loss, _ = reduce_token_loss(-objective + settings["kl_beta"] * kl, lengths, mode)
         # Backpropagate before switching adapters so recomputation uses the same adapter.
         (loss / denominator).backward()
+        ent_sum = entropy.sum().item()
+        kl_sum = kl.detach().sum().item()
+        clip_sum = clipped.sum().item()
         metrics["loss"] += loss.detach().item()
-        metrics["entropy"] += entropy.sum().item()
-        metrics["kl_sft"] += kl.detach().sum().item()
-        metrics["clip_frac"] += clipped.sum().item()
+        metrics["entropy"] += ent_sum
+        metrics["kl_sft"] += kl_sum
+        metrics["clip_frac"] += clip_sum
         metrics["logprob_diff_vllm_pt"] += (new.detach() - old).abs().sum().item()
+        rm = role_metrics[trajectory.role]
+        rm["entropy"] += ent_sum
+        rm["kl_sft"] += kl_sum
+        rm["clip_frac"] += clip_sum
+        rm["tokens"] += len(scores)
         total_tokens += len(scores)
 
     result = {key: value / (denominator if key == "loss" else total_tokens) for key, value in metrics.items()}
@@ -336,9 +351,17 @@ def train_step(adapters, optimizer, samples, settings, device, pad_token_id):
     if not all(isfinite(value) for value in result.values()):
         raise RuntimeError("Nonfinite DAPO metric; update aborted")
     # AdamW skips unused adapters because zero_grad used set_to_none=True.
-    torch.nn.utils.clip_grad_norm_(adapters.trainable_parameters(), settings["max_grad_norm"], error_if_nonfinite=True)
+    grad_norm = torch.nn.utils.clip_grad_norm_(
+        adapters.trainable_parameters(), settings["max_grad_norm"], error_if_nonfinite=True,
+    )
     optimizer.step()
     optimizer.zero_grad(set_to_none=True)
+    result["grad_norm"] = float(grad_norm)
+    for role, prefix in (("coordinator", "coord"), ("searcher", "search")):
+        rm = role_metrics[role]
+        toks = rm["tokens"]
+        for metric_name in ("entropy", "kl_sft", "clip_frac"):
+            result[f"{prefix}_{metric_name}"] = rm[metric_name] / toks if toks else None
     return result
 
 
@@ -457,10 +480,51 @@ class MemoryBudget:
                 self.observe()
 
 
+def rollout_behavior_metrics(flat):
+    searcher_rewards = [r for row in flat for r in row.reward.searchers]
+    turn_lens = [
+        end - start
+        for row in flat
+        for traj in (row.episode.coordinator_trajectory, *(s.trajectory for s in row.episode.searcher_trajectories))
+        for start, end in traj.turn_spans
+    ]
+    sub_breakdowns = [
+        sub_b for row in flat for sub_b in (row.reward.breakdown.get("searchers") or [])
+    ]
+    coord_breakdowns = [row.reward.breakdown.get("coordinator") or {} for row in flat]
+    groundings = [sb["grounding"]["quality"] for sb in sub_breakdowns if isinstance(sb.get("grounding"), dict)]
+    return {
+        "mean_reward": mean(row.reward.coordinator for row in flat),
+        "coord_mean_reward": mean(row.reward.coordinator for row in flat),
+        "searcher_mean_reward": mean(searcher_rewards) if searcher_rewards else None,
+        "em": mean(row.em for row in flat),
+        "token_f1": mean(row.f1 for row in flat),
+        "answered_rate": mean(row.episode.termination_reason == "answered" for row in flat),
+        "protocol_error_rate": mean(row.episode.termination_reason == "protocol_error" for row in flat),
+        "mean_delegations": mean(row.episode.num_delegations for row in flat),
+        "mean_searches": mean(row.episode.num_searches for row in flat),
+        "mean_turn_tokens": mean(turn_lens) if turn_lens else 0.0,
+        "repeat_query_rate": mean(bool(sb.get("repeat_penalty", 0.0) > 0) for sb in sub_breakdowns) if sub_breakdowns else 0.0,
+        "repeat_delegation_rate": mean(bool(cb.get("repeat_penalty", 0.0) > 0) for cb in coord_breakdowns),
+        "mean_searcher_grounding": mean(groundings) if groundings else None,
+    }
+
+
 async def evaluate(harness_factory, rows, semaphore):
     evaluations = await gather_rollouts(harness_factory, rows, count=1, semaphore=semaphore)
-    return {"eval_em": mean(em for _, em, _ in evaluations), "eval_token_f1": mean(f1 for _, _, f1 in evaluations),
-            "eval_answered_rate": mean(ep.termination_reason == "answered" for ep, _, _ in evaluations)}
+    report = {
+        "eval_em": mean(em for _, em, _ in evaluations),
+        "eval_token_f1": mean(f1 for _, _, f1 in evaluations),
+        "eval_answered_rate": mean(ep.termination_reason == "answered" for ep, _, _ in evaluations),
+        "eval_mean_delegations": mean(ep.num_delegations for ep, _, _ in evaluations),
+        "eval_mean_searches": mean(ep.num_searches for ep, _, _ in evaluations),
+    }
+    for hop in (2, 3, 4):
+        hop_items = [(em, f1) for row, (_, em, f1) in zip(rows, evaluations, strict=True) if row.get("hops") == hop]
+        if hop_items:
+            report[f"eval_em_{hop}hop"] = mean(em for em, _ in hop_items)
+            report[f"eval_f1_{hop}hop"] = mean(f1 for _, f1 in hop_items)
+    return report
 
 
 async def run_training(*, settings, adapters, backend, harness_factory, sampler, snapshots, output,
@@ -488,8 +552,7 @@ async def run_training(*, settings, adapters, backend, harness_factory, sampler,
             step = index + 1
             if groups:
                 flat = [rollout for group in groups for rollout in group]
-                metrics.update(mean_reward=mean(row.reward.coordinator for row in flat),
-                               em=mean(row.em for row in flat), token_f1=mean(row.f1 for row in flat))
+                metrics.update(rollout_behavior_metrics(flat))
                 async with memory.training(backend):
                     metrics.update(train_step(adapters, optimizer, samples, settings, device, pad_token_id))
                     version += 1
