@@ -2,6 +2,7 @@
 
 import argparse
 import asyncio
+import gc
 from collections import defaultdict
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -486,17 +487,22 @@ class MemoryBudget:
         external_bytes = None
         try:
             if self.cuda:
-                # Warm PyTorch's CUDACachingAllocator pool immediately after vLLM sleep so
-                # driver VRAM stays locked (<0.1s handoff) while model weights & activations
-                # allocate directly out of the pre-warmed pool.
+                # Warm PyTorch's CUDACachingAllocator pool in 1 GiB chunks immediately after
+                # vLLM sleep so driver VRAM stays locked (<0.1s handoff) while preventing any
+                # small surviving tensor from pinning a single monolithic multi-GiB segment.
                 free, total = torch.cuda.mem_get_info(self.device)
                 current_used = total - free
                 pool_bytes = self._sleep_guard_bytes(current_used)
                 if pool_bytes > 0:
                     if (current_used + pool_bytes) / GIB >= self.limit:
                         raise RuntimeError("CUDA pool warmup would exceed the VRAM budget")
-                    warm = torch.empty(pool_bytes, dtype=torch.uint8, device=self.device)
-                    del warm  # intentionally retained in PyTorch CUDACachingAllocator
+                    chunks = []
+                    remaining = pool_bytes
+                    while remaining > 0:
+                        chunk_size = min(GIB, remaining)
+                        chunks.append(torch.empty(chunk_size, dtype=torch.uint8, device=self.device))
+                        remaining -= chunk_size
+                    del chunks  # intentionally retained in PyTorch CUDACachingAllocator
                 if self.offload and adapters is not None:
                     adapters.model.to(self.device)
                     _move_optimizer_state(optimizer, self.device)
@@ -519,7 +525,12 @@ class MemoryBudget:
                     if adapters is not None:
                         adapters.model.to("cpu")
                 if self.cuda:
+                    gc.collect()
                     torch.cuda.empty_cache()
+                    rem_res = torch.cuda.memory_reserved(self.device) / GIB
+                    if self.offload and rem_res > 2.0:
+                        rem_alloc = torch.cuda.memory_allocated(self.device) / GIB
+                        print(f"WARN: pre-wake PyTorch reserved={rem_res:.2f} GiB allocated={rem_alloc:.2f} GiB", flush=True)
                 await backend.wake_up()
                 self.observe()
 

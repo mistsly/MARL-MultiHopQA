@@ -327,9 +327,14 @@ def test_cuda_guard_lifecycle_with_cpu_stubs(monkeypatch):
     monkeypatch.setattr(torch.cuda, "synchronize", lambda _: None)
     monkeypatch.setattr(torch.cuda, "empty_cache", lambda: events.append("trim"))
 
+    allocated_bytes = 0
+
     def allocate(size, **kwargs):
-        assert size == int(16.5 * dapo.GIB) and kwargs["device"].type == "cuda"
-        events.append("guard")
+        nonlocal allocated_bytes
+        assert kwargs["device"].type == "cuda"
+        allocated_bytes += size
+        if "guard" not in events:
+            events.append("guard")
         return Guard()
 
     monkeypatch.setattr(torch, "empty", allocate)
@@ -342,7 +347,10 @@ def test_cuda_guard_lifecycle_with_cpu_stubs(monkeypatch):
 
     with pytest.raises(RuntimeError, match="optimizer failed"):
         asyncio.run(failure())
-    assert events == ["sleep", "guard", "release", "update", "trim", "wake"]
+    assert allocated_bytes == int(16.5 * dapo.GIB)
+    assert events[0] == "sleep" and events[1] == "guard"
+    assert events[-3:] == ["update", "trim", "wake"]
+    assert "release" in events[2:-3]
     assert budget.peak_gib == 28
 
 
