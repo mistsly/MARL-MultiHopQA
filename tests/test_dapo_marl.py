@@ -342,7 +342,7 @@ def test_cuda_guard_lifecycle_with_cpu_stubs(monkeypatch):
 
     with pytest.raises(RuntimeError, match="optimizer failed"):
         asyncio.run(failure())
-    assert events == ["sleep", "guard", "update", "release", "trim", "wake"]
+    assert events == ["sleep", "guard", "release", "update", "trim", "wake"]
     assert budget.peak_gib == 28
 
 

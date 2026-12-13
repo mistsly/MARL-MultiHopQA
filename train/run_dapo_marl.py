@@ -474,20 +474,26 @@ class MemoryBudget:
     @asynccontextmanager
     async def training(self, backend, adapters=None):
         await backend.sleep(level=1)
-        guard, external_bytes = None, None
+        external_bytes = None
         try:
             if self.cuda:
+                # Warm PyTorch's CUDACachingAllocator pool immediately after vLLM sleep so
+                # driver VRAM stays locked (<0.1s handoff) while model weights & activations
+                # allocate directly out of the pre-warmed pool.
+                free, total = torch.cuda.mem_get_info(self.device)
+                current_used = total - free
+                pool_bytes = self._sleep_guard_bytes(current_used)
+                if pool_bytes > 0:
+                    if (current_used + pool_bytes) / GIB >= self.limit:
+                        raise RuntimeError("CUDA pool warmup would exceed the VRAM budget")
+                    warm = torch.empty(pool_bytes, dtype=torch.uint8, device=self.device)
+                    del warm  # intentionally retained in PyTorch CUDACachingAllocator
                 if self.offload and adapters is not None:
                     adapters.model.to(self.device)
                 free, total = torch.cuda.mem_get_info(self.device)
                 current_used = total - free
                 external_bytes = max(0, current_used - torch.cuda.memory_reserved(self.device))
-                alloc_bytes = self._sleep_guard_bytes(current_used)
-                if (current_used + alloc_bytes) / GIB >= self.limit:
-                    raise RuntimeError("CUDA sleep guard would exceed the VRAM budget")
                 torch.cuda.reset_peak_memory_stats(self.device)
-                if alloc_bytes > 0:
-                    guard = torch.empty(alloc_bytes, dtype=torch.uint8, device=self.device)
                 self.observe()
             yield
         finally:
@@ -496,7 +502,6 @@ class MemoryBudget:
                     torch.cuda.synchronize(self.device)
                     self.observe(external_bytes)
             finally:
-                del guard
                 if self.cuda and self.offload and adapters is not None:
                     adapters.model.to("cpu")
                 if self.cuda:
