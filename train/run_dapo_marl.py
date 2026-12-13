@@ -475,10 +475,9 @@ class MemoryBudget:
 
     def _sleep_guard_bytes(self, current_used):
         if self.floor_bytes > 0:
-            # Dynamically top up to target_vram_floor_gib while leaving >= 2.5 GiB headroom for backward.
-            effective_floor = max(self.floor_bytes, int((self.limit - 5.5) * GIB)) if self.offload else self.floor_bytes
-            safe_cap = max(0, int((self.limit - 2.5) * GIB) - current_used)
-            return min(max(0, effective_floor - current_used), safe_cap)
+            # Dynamically top up to target_vram_floor_gib while leaving generous headroom for backward.
+            safe_cap = max(0, int((self.limit - 4.0) * GIB) - current_used)
+            return min(max(0, self.floor_bytes - current_used), safe_cap)
         return self.guard_bytes
 
     @asynccontextmanager

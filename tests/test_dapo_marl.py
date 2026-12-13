@@ -359,10 +359,10 @@ def test_dynamic_vram_floor_and_reset_from_reference(tmp_path, monkeypatch):
     budget = dapo.MemoryBudget(torch.device("cuda"), cfg)
     assert budget._sleep_guard_bytes(int(18.5 * dapo.GIB)) == int(18.0 * dapo.GIB)
     assert budget._sleep_guard_bytes(int(40.0 * dapo.GIB)) == 0
-    # Respects limit - 2.5 GiB safety cap even if target_vram_floor_gib is higher.
+    # Respects limit - 4.0 GiB safety cap even if target_vram_floor_gib is higher.
     high_cfg = settings(target_vram_floor_gib=41.0, sleep_vram_guard_gib=0.0, vram_limit_gib=42.0)
     high_budget = dapo.MemoryBudget(torch.device("cuda"), high_cfg)
-    assert high_budget._sleep_guard_bytes(int(18.5 * dapo.GIB)) == int(21.0 * dapo.GIB)
+    assert high_budget._sleep_guard_bytes(int(18.5 * dapo.GIB)) == int(19.5 * dapo.GIB)
 
     # Verify reset_from_reference restores mutated trainable adapters from frozen sft_ref.
     adapters = make_adapters(tmp_path, "multi")
