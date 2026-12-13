@@ -422,6 +422,15 @@ def select_residency_mode(free_gib, configured="auto"):
     return "coresident" if free_gib >= 43.0 else "offload"
 
 
+def _move_optimizer_state(optimizer, device):
+    if optimizer is None:
+        return
+    for state in optimizer.state.values():
+        for key, value in state.items():
+            if torch.is_tensor(value):
+                state[key] = value.to(device)
+
+
 class MemoryBudget:
     def __init__(self, device, settings, *, residency_mode="coresident", external_baseline_gib=0.0):
         self.device = device
@@ -472,7 +481,7 @@ class MemoryBudget:
         return self.guard_bytes
 
     @asynccontextmanager
-    async def training(self, backend, adapters=None):
+    async def training(self, backend, adapters=None, optimizer=None):
         await backend.sleep(level=1)
         external_bytes = None
         try:
@@ -490,6 +499,7 @@ class MemoryBudget:
                     del warm  # intentionally retained in PyTorch CUDACachingAllocator
                 if self.offload and adapters is not None:
                     adapters.model.to(self.device)
+                    _move_optimizer_state(optimizer, self.device)
                 free, total = torch.cuda.mem_get_info(self.device)
                 current_used = total - free
                 external_bytes = max(0, current_used - torch.cuda.memory_reserved(self.device))
@@ -502,8 +512,12 @@ class MemoryBudget:
                     torch.cuda.synchronize(self.device)
                     self.observe(external_bytes)
             finally:
-                if self.cuda and self.offload and adapters is not None:
-                    adapters.model.to("cpu")
+                if self.cuda and self.offload:
+                    if optimizer is not None:
+                        optimizer.zero_grad(set_to_none=True)
+                        _move_optimizer_state(optimizer, "cpu")
+                    if adapters is not None:
+                        adapters.model.to("cpu")
                 if self.cuda:
                     torch.cuda.empty_cache()
                 await backend.wake_up()
@@ -583,7 +597,7 @@ async def run_training(*, settings, adapters, backend, harness_factory, sampler,
             if groups:
                 flat = [rollout for group in groups for rollout in group]
                 metrics.update(rollout_behavior_metrics(flat))
-                async with memory.training(backend, adapters):
+                async with memory.training(backend, adapters, optimizer=optimizer):
                     metrics.update(train_step(adapters, optimizer, samples, settings, device, pad_token_id))
                     version += 1
                     next_snapshot = snapshots.prepare(version)
