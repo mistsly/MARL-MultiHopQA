@@ -414,13 +414,27 @@ class AdapterSnapshots:
         self.previous = (path, requests)
 
 
+def select_residency_mode(free_gib, configured="auto"):
+    if configured not in ("auto", "coresident", "offload"):
+        raise ValueError(f"Invalid residency_mode: {configured}")
+    if configured != "auto":
+        return configured
+    return "coresident" if free_gib >= 43.0 else "offload"
+
+
 class MemoryBudget:
-    def __init__(self, device, settings):
+    def __init__(self, device, settings, *, residency_mode="coresident", external_baseline_gib=0.0):
         self.device = device
         self.cuda = device.type == "cuda"
+        self.residency_mode = residency_mode
+        self.offload = residency_mode == "offload"
         self.floor_bytes = int(settings.get("target_vram_floor_gib", 0.0) * GIB)
         self.guard_bytes = int(settings.get("sleep_vram_guard_gib", 0.0) * GIB)
         self.limit = settings["vram_limit_gib"]
+        if self.cuda and self.offload and external_baseline_gib > 1.0:
+            _, total = torch.cuda.mem_get_info(self.device)
+            # On a shared GPU with an existing external process, keep a 1.5 GiB hardware safety margin.
+            self.limit = min(total / GIB - 1.5, max(self.limit, external_baseline_gib + 35.0))
         self.peak_gib = 0.0
 
     def observe(self, external_bytes=None):
@@ -435,6 +449,12 @@ class MemoryBudget:
 
     def rollout_fraction(self, desired, parameters):
         free, total = torch.cuda.mem_get_info(self.device)
+        if self.offload:
+            # Trainer is offloaded to CPU during rollout; greedily claim most free VRAM while leaving ~5 GiB safety.
+            target_vllm_gib = max(0.0, min(total / GIB * 0.62, free / GIB - 5.0))
+            if target_vllm_gib < 18.0:
+                raise RuntimeError(f"Insufficient free VRAM ({free / GIB:.2f} GiB) for offload vLLM rollout")
+            return target_vllm_gib / (total / GIB)
         adam_bytes = 2 * sum(p.numel() * p.element_size() for p in parameters)
         used = total - free
         # Reserve both lazy AdamW moments and headroom for CUDA context/allocator rounding.
@@ -446,16 +466,19 @@ class MemoryBudget:
     def _sleep_guard_bytes(self, current_used):
         if self.floor_bytes > 0:
             # Dynamically top up to target_vram_floor_gib while leaving >= 2.5 GiB headroom for backward.
+            effective_floor = max(self.floor_bytes, int((self.limit - 5.5) * GIB)) if self.offload else self.floor_bytes
             safe_cap = max(0, int((self.limit - 2.5) * GIB) - current_used)
-            return min(max(0, self.floor_bytes - current_used), safe_cap)
+            return min(max(0, effective_floor - current_used), safe_cap)
         return self.guard_bytes
 
     @asynccontextmanager
-    async def training(self, backend):
+    async def training(self, backend, adapters=None):
         await backend.sleep(level=1)
         guard, external_bytes = None, None
         try:
             if self.cuda:
+                if self.offload and adapters is not None:
+                    adapters.model.to(self.device)
                 free, total = torch.cuda.mem_get_info(self.device)
                 current_used = total - free
                 external_bytes = max(0, current_used - torch.cuda.memory_reserved(self.device))
@@ -474,6 +497,8 @@ class MemoryBudget:
                     self.observe(external_bytes)
             finally:
                 del guard
+                if self.cuda and self.offload and adapters is not None:
+                    adapters.model.to("cpu")
                 if self.cuda:
                     torch.cuda.empty_cache()
                 await backend.wake_up()
@@ -553,7 +578,7 @@ async def run_training(*, settings, adapters, backend, harness_factory, sampler,
             if groups:
                 flat = [rollout for group in groups for rollout in group]
                 metrics.update(rollout_behavior_metrics(flat))
-                async with memory.training(backend):
+                async with memory.training(backend, adapters):
                     metrics.update(train_step(adapters, optimizer, samples, settings, device, pad_token_id))
                     version += 1
                     next_snapshot = snapshots.prepare(version)
@@ -662,12 +687,19 @@ async def run(args):
     )
     base.config.use_cache = False
     base.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+    free_start, total_start = torch.cuda.mem_get_info(device)
+    free_start_gib = free_start / GIB
+    external_start_gib = (total_start - free_start) / GIB
+    residency_mode = select_residency_mode(free_start_gib, first_settings.get("residency_mode", "auto"))
+    print(f"residency_mode={residency_mode} free_start_gib={free_start_gib:.2f} external_start_gib={external_start_gib:.2f}", flush=True)
     adapters = load_adapters(base, paths, first_settings)
-    adapters.model.to(device)
-    memory = MemoryBudget(device, first_settings)
+    if residency_mode == "coresident":
+        adapters.model.to(device)
+    memory = MemoryBudget(device, first_settings, residency_mode=residency_mode,
+                          external_baseline_gib=external_start_gib)
     memory.observe()
     fraction = memory.rollout_fraction(first_settings["vllm_gpu_memory_utilization"], adapters.trainable_parameters())
-    print(f"vllm_gpu_memory_utilization={fraction:.5f}", flush=True)
+    print(f"vllm_gpu_memory_utilization={fraction:.5f} effective_vram_limit_gib={memory.limit:.2f}", flush=True)
     project["vllm"]["gpu_memory_utilization"] = fraction
     eos_ids = tokenizer.encode(EOS_TOKEN, add_special_tokens=False)
     if eos_ids != [151643]:
@@ -678,9 +710,10 @@ async def run(args):
         memory.observe()
         if args.preflight_only:
             for _ in range(3):
-                async with memory.training(backend):
+                async with memory.training(backend, adapters):
                     pass
-            print(json.dumps({"preflight_cycles": 3, "peak_vram_gib": memory.peak_gib}), flush=True)
+            print(json.dumps({"preflight_cycles": 3, "residency_mode": residency_mode,
+                              "peak_vram_gib": memory.peak_gib}), flush=True)
             return
         retriever = build_retriever(project, tokenizer)
         version = 0
@@ -694,7 +727,8 @@ async def run(args):
                 balanced_sample(eval_data, min(len(eval_data), settings["eval_limit"]), settings["seed"])
                 if settings["eval_every_steps"] else []
             )
-            memory = MemoryBudget(device, settings)
+            memory = MemoryBudget(device, settings, residency_mode=residency_mode,
+                                  external_baseline_gib=external_start_gib)
 
             def harness(temperature, top_p=1.0, _rng=rng):
                 policy = backend.with_sampling(temperature=temperature, top_p=top_p, seed=_rng.randrange(2**31))

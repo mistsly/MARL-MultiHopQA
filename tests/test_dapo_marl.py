@@ -377,3 +377,7 @@ def test_dynamic_vram_floor_and_reset_from_reference(tmp_path, monkeypatch):
     ))
     assert parsed == [(Path("configs/r0.yaml"), Path("outputs/r0")),
                       (Path("configs/r1.yaml"), Path("outputs/r1"))]
+    # Verify auto residency mode selection.
+    assert dapo.select_residency_mode(46.0, "auto") == "coresident"
+    assert dapo.select_residency_mode(38.5, "auto") == "offload"
+    assert dapo.select_residency_mode(38.5, "coresident") == "coresident"
