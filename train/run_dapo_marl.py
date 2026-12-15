@@ -76,11 +76,22 @@ def active_roles(settings, update_index):
     return (ROLES[(update_index // settings["alternating_interval"]) % len(ROLES)],)
 
 
-def standardized(rows):
+def standardized(rows, *, mode="grpo"):
     """Weight episodes equally. Each row may contain several independently scored subtasks."""
     center = mean(mean(row) for row in rows)
+    if mode == "dr_grpo":
+        return [[reward - center for reward in row] for row in rows]
     spread = sqrt(mean(mean((reward - center)**2 for reward in row) for row in rows))
     return [[(reward - center) / spread if spread >= 1e-6 else 0.0 for reward in row] for row in rows]
+
+
+def has_outcome_contrast(rollouts, min_spread=0.35):
+    """Require real team-outcome contrast so dense local shaping cannot bypass dynamic sampling."""
+    ems = [row.em for row in rollouts]
+    if 0 < sum(ems) < len(ems):
+        return True
+    teams = [row.reward.breakdown["team_reward"] for row in rollouts]
+    return (max(teams) - min(teams)) >= min_spread
 
 
 @dataclass
@@ -97,11 +108,11 @@ class Sample:
     advantage: float
 
 
-def group_samples(rollouts):
-    coord_adv = standardized([[row.reward.coordinator] for row in rollouts])
+def group_samples(rollouts, *, advantage_norm="grpo"):
+    coord_adv = standardized([[row.reward.coordinator] for row in rollouts], mode=advantage_norm)
     search_adv = standardized([
         row.reward.searchers or [row.reward.breakdown["team_reward"]] for row in rollouts
-    ])
+    ], mode=advantage_norm)
     samples = []
     for row, coord, search in zip(rollouts, coord_adv, search_adv, strict=True):
         episode = row.episode
@@ -209,8 +220,14 @@ async def collect_groups(sampler, harness_factory, composer, settings, roles, se
                         for result, em, f1 in results[i * group_size:(i + 1) * group_size]]
             cf_samples += await add_counterfactuals(row, rollouts, composer.config, settings, harness_factory,
                                                      semaphore, rng)
-            samples = [sample for sample in group_samples(rollouts) if sample.trajectory.role in roles]
-            if not any(sample.advantage for sample in samples):
+            outcome_ok = (
+                has_outcome_contrast(rollouts, settings.get("min_outcome_spread", 0.35))
+                if settings.get("outcome_gated_dynamic_sampling", False) else True
+            )
+            samples = [sample for sample in group_samples(
+                rollouts, advantage_norm=settings.get("advantage_norm", "grpo"),
+            ) if sample.trajectory.role in roles]
+            if not outcome_ok or not any(sample.advantage for sample in samples):
                 skipped += 1
                 if all(r.em == 0.0 for r in rollouts):
                     skipped_all_zero += 1
@@ -379,12 +396,14 @@ class AdapterSnapshots:
         self.request_factory = request_factory
         self.previous = None
 
-    def save(self, directory):
+    def save(self, directory, *, overwrite=False):
         directory.parent.mkdir(parents=True, exist_ok=True)
         with TemporaryDirectory(dir=directory.parent) as staging:
             path = Path(staging) / "adapters"
             self.adapters.model.save_pretrained(path, selected_adapters=list(self.adapters.parameters),
                                                safe_serialization=True)
+            if overwrite and directory.exists():
+                rmtree(directory)
             path.rename(directory)
         return directory
 
@@ -593,6 +612,7 @@ async def run_training(*, settings, adapters, backend, harness_factory, sampler,
     rng = Random(settings["seed"])
     output.mkdir(parents=True, exist_ok=True)
     version = initial_version
+    best_eval = (-1.0, -1.0)
     await snapshots.publish(snapshots.prepare(version), backend)
     with (output / "metrics.jsonl").open("x", encoding="utf-8", buffering=1) as log:
         for index in range(settings["max_steps"]):
@@ -618,7 +638,12 @@ async def run_training(*, settings, adapters, backend, harness_factory, sampler,
                 if settings["save_every_steps"] and version % settings["save_every_steps"] == 0:
                     snapshots.save(output / "checkpoints" / f"step_{version:06d}")
             if eval_rows and eval_factory and settings["eval_every_steps"] and step % settings["eval_every_steps"] == 0:
-                metrics.update(await evaluate(eval_factory, eval_rows, semaphore))
+                eval_report = await evaluate(eval_factory, eval_rows, semaphore)
+                metrics.update(eval_report)
+                score = (eval_report["eval_em"], eval_report["eval_token_f1"])
+                if score > best_eval:
+                    best_eval = score
+                    snapshots.save(output / "checkpoints" / "best", overwrite=True)
             memory.observe()
             record = {**metrics, **stats, "step": step, "optimizer_steps": version,
                       "step_skipped": not groups, "active_roles": roles, "adapter_ids": {
@@ -636,6 +661,8 @@ def validate_settings(settings):
                          ("update_schedule", ("sync", "alternating")), ("shared_init_role", ROLES)):
         if settings[key] not in choices:
             raise ValueError(f"Invalid {key}: {settings[key]}")
+    if settings.get("advantage_norm", "grpo") not in ("grpo", "dr_grpo"):
+        raise ValueError(f"Invalid advantage_norm: {settings.get('advantage_norm')}")
     RewardConfig(stage=settings["reward_stage"])
     for key in ("alternating_interval", "questions_per_step", "dynamic_sampling_max_resample_factor",
                 "cf_rollouts", "rollout_concurrency", "chunk_size", "max_steps", "eval_limit"):

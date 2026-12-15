@@ -389,3 +389,17 @@ def test_dynamic_vram_floor_and_reset_from_reference(tmp_path, monkeypatch):
     assert dapo.select_residency_mode(46.0, "auto") == "coresident"
     assert dapo.select_residency_mode(38.5, "auto") == "offload"
     assert dapo.select_residency_mode(38.5, "coresident") == "coresident"
+
+    # Verify Dr.GRPO advantage centering (no std amplification) and outcome-gated dynamic sampling.
+    dr = dapo.standardized([[0.0], [0.04]], mode="dr_grpo")
+    assert dr == [[pytest.approx(-0.02)], [pytest.approx(0.02)]]
+    grpo = dapo.standardized([[0.0], [0.04]], mode="grpo")
+    assert grpo == [[pytest.approx(-1.0)], [pytest.approx(1.0)]]
+
+    def fake_rollout(em, team):
+        return dapo.Rollout(None, dapo.EpisodeRewards(team, [team], {"team_reward": team}), em, team)
+
+    assert not dapo.has_outcome_contrast([fake_rollout(0.0, 0.0), fake_rollout(0.0, 0.15)], min_spread=0.35)
+    assert dapo.has_outcome_contrast([fake_rollout(0.0, 0.0), fake_rollout(1.0, 1.0)], min_spread=0.35)
+    assert dapo.has_outcome_contrast([fake_rollout(0.0, 0.0), fake_rollout(0.0, 0.5)], min_spread=0.35)
+    assert not dapo.has_outcome_contrast([fake_rollout(1.0, 1.0), fake_rollout(1.0, 1.0)], min_spread=0.35)
