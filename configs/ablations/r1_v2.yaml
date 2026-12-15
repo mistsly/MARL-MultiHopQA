@@ -20,7 +20,7 @@ cf_rollouts: 4
 rollout_concurrency: 8
 rollout_temperature: 0.8
 rollout_top_p: 0.95
-residency_mode: auto
+residency_mode: locked
 vllm_gpu_memory_utilization: 0.42
 target_vram_floor_gib: 36.5
 sleep_vram_guard_gib: 0.0

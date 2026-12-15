@@ -435,11 +435,11 @@ class AdapterSnapshots:
 
 
 def select_residency_mode(free_gib, configured="auto"):
-    if configured not in ("auto", "coresident", "offload"):
+    if configured not in ("auto", "locked", "coresident", "offload"):
         raise ValueError(f"Invalid residency_mode: {configured}")
     if configured != "auto":
         return configured
-    return "coresident" if free_gib >= 45.5 else "offload"
+    return "locked" if free_gib >= 40.5 else "offload"
 
 
 def _move_optimizer_state(optimizer, device):
@@ -456,14 +456,14 @@ class MemoryBudget:
         self.device = device
         self.cuda = device.type == "cuda"
         self.residency_mode = residency_mode
+        self.locked = residency_mode == "locked"
         self.offload = residency_mode == "offload"
         self.floor_bytes = int(settings.get("target_vram_floor_gib", 0.0) * GIB)
         self.guard_bytes = int(settings.get("sleep_vram_guard_gib", 0.0) * GIB)
         self.limit = settings["vram_limit_gib"]
-        if self.cuda and self.offload and external_baseline_gib > 1.0:
+        if self.cuda and (self.offload or self.locked) and external_baseline_gib > 1.0:
             _, total = torch.cuda.mem_get_info(self.device)
-            # On a shared GPU with an existing external process, keep a 1.5 GiB hardware safety margin.
-            self.limit = min(total / GIB - 1.5, max(self.limit, external_baseline_gib + 35.0))
+            self.limit = min(total / GIB - 1.5, max(self.limit, external_baseline_gib + 38.0))
         self.peak_gib = 0.0
 
     def observe(self, external_bytes=None):
@@ -478,6 +478,15 @@ class MemoryBudget:
 
     def rollout_fraction(self, desired, parameters):
         free, total = torch.cuda.mem_get_info(self.device)
+        if self.locked:
+            # Zero-sleep permanent co-residency: PyTorch stays on GPU forever, vLLM stays awake forever.
+            # Reserve 6.0 GiB below free for PyTorch backward/AdamW pool + hardware margin.
+            target_vllm_gib = max(0.0, min(total / GIB * 0.46, free / GIB - 6.0))
+            if target_vllm_gib < 17.5:
+                raise RuntimeError(
+                    f"Insufficient free VRAM after PyTorch ({free / GIB:.2f} GiB) for zero-sleep locked vLLM"
+                )
+            return target_vllm_gib / (total / GIB)
         if self.offload:
             # Trainer is offloaded to CPU during rollout; leave >= 6 GiB margin for shared-GPU neighbor spikes.
             target_vllm_gib = max(0.0, min(total / GIB * 0.52, free / GIB - 6.0))
@@ -499,8 +508,32 @@ class MemoryBudget:
             return min(max(0, self.floor_bytes - current_used), safe_cap)
         return self.guard_bytes
 
+    def warm_locked_pool(self):
+        """Pre-warm PyTorch's CUDACachingAllocator once after vLLM init and never release it."""
+        if not (self.cuda and self.locked):
+            return 0
+        free, _ = torch.cuda.mem_get_info(self.device)
+        # Keep >= 2.5 GiB hardware headroom while locking ~3.5-4.5 GiB inside PyTorch's caching pool.
+        pool_bytes = min(int(4.5 * GIB), max(0, free - int(2.5 * GIB)))
+        if pool_bytes > 0:
+            warm = torch.empty(pool_bytes, dtype=torch.uint8, device=self.device)
+            del warm  # intentionally retained in CUDACachingAllocator for the entire run
+        self.observe()
+        return pool_bytes
+
     @asynccontextmanager
     async def training(self, backend, adapters=None, optimizer=None):
+        if self.locked:
+            if self.cuda:
+                torch.cuda.reset_peak_memory_stats(self.device)
+                self.observe()
+            try:
+                yield
+            finally:
+                if self.cuda:
+                    torch.cuda.synchronize(self.device)
+                    self.observe()
+            return
         await backend.sleep(level=1)
         external_bytes = None
         try:
@@ -749,7 +782,7 @@ async def run(args):
     residency_mode = select_residency_mode(free_start_gib, first_settings.get("residency_mode", "auto"))
     print(f"residency_mode={residency_mode} free_start_gib={free_start_gib:.2f} external_start_gib={external_start_gib:.2f}", flush=True)
     adapters = load_adapters(base, paths, first_settings)
-    if residency_mode == "coresident":
+    if residency_mode in ("coresident", "locked"):
         adapters.model.to(device)
     memory = MemoryBudget(device, first_settings, residency_mode=residency_mode,
                           external_baseline_gib=external_start_gib)
@@ -763,6 +796,9 @@ async def run(args):
     project["vllm"]["stop_token_ids"] = eos_ids
     backend = VLLMPolicyBackend.from_config(project, seed=first_settings["seed"])
     try:
+        if residency_mode == "locked":
+            warmed = memory.warm_locked_pool()
+            print(f"locked_pool_warmed_gib={warmed / GIB:.2f}", flush=True)
         memory.observe()
         if args.preflight_only:
             for _ in range(3):

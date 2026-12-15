@@ -386,9 +386,30 @@ def test_dynamic_vram_floor_and_reset_from_reference(tmp_path, monkeypatch):
     assert parsed == [(Path("configs/r0.yaml"), Path("outputs/r0")),
                       (Path("configs/r1.yaml"), Path("outputs/r1"))]
     # Verify auto residency mode selection.
-    assert dapo.select_residency_mode(46.0, "auto") == "coresident"
+    assert dapo.select_residency_mode(46.0, "auto") == "locked"
+    assert dapo.select_residency_mode(41.0, "auto") == "locked"
     assert dapo.select_residency_mode(38.5, "auto") == "offload"
     assert dapo.select_residency_mode(38.5, "coresident") == "coresident"
+    assert dapo.select_residency_mode(38.5, "locked") == "locked"
+
+    # Verify locked mode never calls sleep(), wake_up(), or empty_cache().
+    locked_events = []
+
+    class ForbiddenBackend:
+        async def sleep(self, level):
+            locked_events.append("sleep")
+
+        async def wake_up(self):
+            locked_events.append("wake")
+
+    locked_budget = dapo.MemoryBudget(torch.device("cpu"), cfg, residency_mode="locked")
+
+    async def locked_step():
+        async with locked_budget.training(ForbiddenBackend()):
+            locked_events.append("update")
+
+    asyncio.run(locked_step())
+    assert locked_events == ["update"]
 
     # Verify Dr.GRPO advantage centering (no std amplification) and outcome-gated dynamic sampling.
     dr = dapo.standardized([[0.0], [0.04]], mode="dr_grpo")
