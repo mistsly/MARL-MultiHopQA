@@ -439,7 +439,7 @@ def select_residency_mode(free_gib, configured="auto"):
         raise ValueError(f"Invalid residency_mode: {configured}")
     if configured != "auto":
         return configured
-    return "coresident" if free_gib >= 43.0 else "offload"
+    return "coresident" if free_gib >= 45.5 else "offload"
 
 
 def _move_optimizer_state(optimizer, device):
