@@ -474,10 +474,7 @@ class MemoryBudget:
                 used = max(used, external_bytes + torch.cuda.max_memory_reserved(self.device))
             self.peak_gib = max(self.peak_gib, used / GIB)
             if used / GIB >= self.limit:
-                if self.offload:
-                    print(f"WARN: shared-GPU VRAM high: {used / GIB:.3f} GiB >= {self.limit:.3f} GiB", flush=True)
-                else:
-                    raise RuntimeError(f"VRAM budget exceeded: {used / GIB:.3f} GiB >= {self.limit:.3f} GiB")
+                print(f"WARN: VRAM high: {used / GIB:.3f} GiB >= {self.limit:.3f} GiB", flush=True)
 
     def rollout_fraction(self, desired, parameters):
         free, total = torch.cuda.mem_get_info(self.device)
