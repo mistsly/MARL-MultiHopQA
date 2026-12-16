@@ -64,9 +64,11 @@ def clipped_objective(new, old, advantage, eps_low, eps_high):
     return torch.minimum(ratio * advantage, clipped * advantage), ratio != clipped
 
 
-def reduce_token_loss(values, turn_lengths, mode):
+def reduce_token_loss(values, turn_lengths, mode, weight=1.0):
     if mode == "token":
         return values.sum(), values.numel()
+    if mode == "episode":
+        return values.mean() * weight, weight
     return torch.stack([turn.mean() for turn in values.split(turn_lengths)]).sum(), len(turn_lengths)
 
 
@@ -106,6 +108,7 @@ class Rollout:
 class Sample:
     trajectory: AgentTrajectory
     advantage: float
+    weight: float = 1.0
 
 
 def group_samples(rollouts, *, advantage_norm="grpo"):
@@ -116,11 +119,19 @@ def group_samples(rollouts, *, advantage_norm="grpo"):
     samples = []
     for row, coord, search in zip(rollouts, coord_adv, search_adv, strict=True):
         episode = row.episode
-        samples.append(Sample(episode.coordinator_trajectory, coord[0]))
-        samples.extend(Sample(sub.trajectory, advantage)
-                       for sub, advantage in zip(episode.searcher_trajectories,
-                                                 search[:len(episode.searcher_trajectories)], strict=True))
-    return [sample for sample in samples if sample.trajectory.turn_spans]
+        if episode.coordinator_trajectory.turn_spans:
+            samples.append(Sample(episode.coordinator_trajectory, coord[0], weight=1.0))
+        valid_subs = [
+            (sub, advantage)
+            for sub, advantage in zip(episode.searcher_trajectories,
+                                      search[:len(episode.searcher_trajectories)], strict=True)
+            if sub.trajectory.turn_spans
+        ]
+        if valid_subs:
+            sub_weight = 1.0 / len(valid_subs)
+            samples.extend(Sample(sub.trajectory, advantage, weight=sub_weight)
+                           for sub, advantage in valid_subs)
+    return samples
 
 
 class HopSampler:
@@ -309,8 +320,11 @@ def load_adapters(base, paths, settings):
 def train_step(adapters, optimizer, samples, settings, device, pad_token_id):
     optimizer.zero_grad(set_to_none=True)
     mode = settings["loss_norm"]
-    denominator = sum(sum(s.trajectory.loss_mask) if mode == "token" else len(s.trajectory.turn_spans)
-                      for s in samples)
+    denominator = sum(
+        sum(s.trajectory.loss_mask) if mode == "token"
+        else (len(s.trajectory.turn_spans) if mode == "turn" else s.weight)
+        for s in samples
+    )
     metrics = dict.fromkeys(("loss", "entropy", "kl_sft", "clip_frac", "logprob_diff_vllm_pt"), 0.0)
     role_metrics = {role: dict.fromkeys(("entropy", "kl_sft", "clip_frac", "tokens"), 0.0) for role in ROLES}
     total_tokens = 0
@@ -343,7 +357,7 @@ def train_step(adapters, optimizer, samples, settings, device, pad_token_id):
         if settings["kl_beta"]:
             delta = (ref - new).clamp(-20.0, 20.0)
             kl = torch.expm1(delta) - delta
-        loss, _ = reduce_token_loss(-objective + settings["kl_beta"] * kl, lengths, mode)
+        loss, _ = reduce_token_loss(-objective + settings["kl_beta"] * kl, lengths, mode, weight=sample.weight)
         # Backpropagate before switching adapters so recomputation uses the same adapter.
         (loss / denominator).backward()
         ent_sum = entropy.sum().item()
@@ -687,7 +701,7 @@ async def run_training(*, settings, adapters, backend, harness_factory, sampler,
 
 
 def validate_settings(settings):
-    for key, choices in (("adapter_mode", ("multi", "shared")), ("loss_norm", ("token", "turn")),
+    for key, choices in (("adapter_mode", ("multi", "shared")), ("loss_norm", ("token", "turn", "episode")),
                          ("update_schedule", ("sync", "alternating")), ("shared_init_role", ROLES)):
         if settings[key] not in choices:
             raise ValueError(f"Invalid {key}: {settings[key]}")
@@ -729,7 +743,7 @@ def read_jsonl(path):
         return [json.loads(line) for line in stream if line.strip()]
 
 
-async def claim_vram_staged(device, target_gib, *, cushion_gib=3.0, streak_required=3):
+async def claim_vram_staged(device, target_gib, *, cushion_gib=3.0, streak_required=4):
     """Incrementally claim free VRAM in 1 GiB chunks until held + free >= target_gib."""
     chunks = []
     streak = 0
@@ -777,7 +791,7 @@ async def claim_vram_staged(device, target_gib, *, cushion_gib=3.0, streak_requi
                     flush=True,
                 )
                 last_log = elapsed
-        await asyncio.sleep(1.0)
+        await asyncio.sleep(0.25)
 
 
 def parse_run_specs(args):

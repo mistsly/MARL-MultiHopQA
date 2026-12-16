@@ -424,3 +424,16 @@ def test_dynamic_vram_floor_and_reset_from_reference(tmp_path, monkeypatch):
     assert dapo.has_outcome_contrast([fake_rollout(0.0, 0.0), fake_rollout(1.0, 1.0)], min_spread=0.35)
     assert dapo.has_outcome_contrast([fake_rollout(0.0, 0.0), fake_rollout(0.0, 0.5)], min_spread=0.35)
     assert not dapo.has_outcome_contrast([fake_rollout(1.0, 1.0), fake_rollout(1.0, 1.0)], min_spread=0.35)
+
+    # Verify episode-level loss_norm cancels length & subtask-count bias to exact 0.0 at ratio=1.
+    win_coord = torch.full((10,), 0.75)
+    fail_coord = torch.full((30,), -0.25)
+    ep_loss_win, w1 = dapo.reduce_token_loss(-win_coord, [10], "episode", weight=1.0)
+    ep_loss_fail, w2 = dapo.reduce_token_loss(-fail_coord, [10, 10, 10], "episode", weight=1.0)
+    # 1 winning episode + 3 failing episodes (each 3x longer) -> exact 0.0 net loss under episode norm!
+    assert (ep_loss_win + 3 * ep_loss_fail).item() == pytest.approx(0.0, abs=1e-6)
+    assert w1 == 1.0 and w2 == 1.0
+    tok_win, _ = dapo.reduce_token_loss(-win_coord, [10], "token")
+    tok_fail, _ = dapo.reduce_token_loss(-fail_coord, [10, 10, 10], "token")
+    # Under token norm, longer failing episodes produce a strictly positive (unlearning!) net loss.
+    assert (tok_win + 3 * tok_fail).item() > 0.0

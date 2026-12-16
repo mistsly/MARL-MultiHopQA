@@ -1,18 +1,18 @@
-# Series 1 v3 · R3 Counterfactual: Calibrated Dr.GRPO sweet spot targeting KL(SFT) in [0.01, 0.04]
+# Series 1 v3 · R3 Counterfactual: Episode-level zero-length-bias Dr.GRPO + outcome-gated dynamic sampling
 reward_stage: R3
 adapter_mode: multi
 shared_init_role: coordinator
 advantage_norm: dr_grpo
 outcome_gated_dynamic_sampling: true
 min_outcome_spread: 0.35
-loss_norm: token
+loss_norm: episode
 update_schedule: sync
 alternating_interval: 1
 group_size: 8
 questions_per_step: 4
 eps_low: 0.20
 eps_high: 0.28
-kl_beta: 0.005
+kl_beta: 0.01
 dynamic_sampling_max_resample_factor: 4
 hop_weights: {2: 0.4, 3: 0.4, 4: 0.2}
 cf_prob: 0.25
@@ -27,10 +27,10 @@ sleep_vram_guard_gib: 0.0
 vram_limit_gib: 42.0
 logprob_diff_limit: 0.10
 chunk_size: 128
-learning_rate: 0.000012
+learning_rate: 0.000006
 max_grad_norm: 1.0
-max_steps: 60
-eval_every_steps: 20
+max_steps: 50
+eval_every_steps: 10
 eval_limit: 200
-save_every_steps: 20
+save_every_steps: 10
 seed: 42
