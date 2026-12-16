@@ -729,6 +729,57 @@ def read_jsonl(path):
         return [json.loads(line) for line in stream if line.strip()]
 
 
+async def claim_vram_staged(device, target_gib, *, cushion_gib=3.0, streak_required=3):
+    """Incrementally claim free VRAM in 1 GiB chunks until held + free >= target_gib."""
+    chunks = []
+    streak = 0
+    started = perf_counter()
+    last_log = -300.0
+    while True:
+        free_bytes, _ = torch.cuda.mem_get_info(device)
+        held_bytes = len(chunks) * GIB
+        avail_gib = (held_bytes + free_bytes) / GIB
+        if avail_gib >= target_gib:
+            streak += 1
+            if streak >= streak_required:
+                print(
+                    f"[claim] Ready: held={held_bytes / GIB:.1f}GiB free={free_bytes / GIB:.1f}GiB "
+                    f"avail={avail_gib:.1f}GiB >= {target_gib:.1f}GiB",
+                    flush=True,
+                )
+                return chunks
+        else:
+            streak = 0
+            can_claim = int(free_bytes / GIB - cushion_gib)
+            need_more = int(max(0.0, target_gib - held_bytes / GIB))
+            to_claim = min(can_claim, need_more)
+            if to_claim > 0:
+                claimed_now = 0
+                for _ in range(to_claim):
+                    try:
+                        chunks.append(torch.empty(GIB, dtype=torch.uint8, device=device))
+                        claimed_now += 1
+                    except torch.cuda.OutOfMemoryError:
+                        break
+                if claimed_now > 0:
+                    free_after, _ = torch.cuda.mem_get_info(device)
+                    print(
+                        f"[claim] +{claimed_now}GiB -> held={len(chunks)}GiB, free={free_after / GIB:.1f}GiB, "
+                        f"avail={len(chunks) + free_after / GIB:.1f}/{target_gib:.1f}GiB",
+                        flush=True,
+                    )
+                    last_log = perf_counter() - started
+            elapsed = perf_counter() - started
+            if elapsed - last_log >= 300.0:
+                print(
+                    f"[claim] Waiting ({int(elapsed)}s): held={len(chunks)}GiB, "
+                    f"free={free_bytes / GIB:.1f}GiB, avail={avail_gib:.1f}/{target_gib:.1f}GiB",
+                    flush=True,
+                )
+                last_log = elapsed
+        await asyncio.sleep(1.0)
+
+
 def parse_run_specs(args):
     if args.runs:
         specs = []
@@ -776,14 +827,24 @@ async def run(args):
     )
     base.config.use_cache = False
     base.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
-    free_start, total_start = torch.cuda.mem_get_info(device)
-    free_start_gib = free_start / GIB
-    external_start_gib = (total_start - free_start) / GIB
+    adapters = load_adapters(base, paths, first_settings)
+    held_chunks = []
+    if args.wait_claim_gib and args.wait_claim_gib > 0:
+        held_chunks = await claim_vram_staged(device, args.wait_claim_gib, cushion_gib=3.0)
+    free_raw, total_start = torch.cuda.mem_get_info(device)
+    held_bytes = len(held_chunks) * GIB
+    free_start_gib = (free_raw + held_bytes) / GIB
+    external_start_gib = max(0.0, (total_start - free_raw - held_bytes) / GIB)
     residency_mode = select_residency_mode(free_start_gib, first_settings.get("residency_mode", "auto"))
     print(f"residency_mode={residency_mode} free_start_gib={free_start_gib:.2f} external_start_gib={external_start_gib:.2f}", flush=True)
-    adapters = load_adapters(base, paths, first_settings)
     if residency_mode in ("coresident", "locked"):
+        # Hand ~18 GiB directly into PyTorch's CUDACachingAllocator with 0s VRAM drop.
+        drop_for_pt = min(len(held_chunks), 18)
+        del held_chunks[:drop_for_pt]
         adapters.model.to(device)
+    if held_chunks:
+        del held_chunks
+        torch.cuda.empty_cache()
     memory = MemoryBudget(device, first_settings, residency_mode=residency_mode,
                           external_baseline_gib=external_start_gib)
     memory.observe()
@@ -858,5 +919,7 @@ if __name__ == "__main__":
     parser.add_argument("--runs", nargs="+",
                         help="Optional multi-run queue in CONFIG_PATH:OUTPUT_DIR format sharing one resident GPU session.")
     parser.add_argument("--max-steps", type=int)
+    parser.add_argument("--wait-claim-gib", type=float, default=0.0,
+                        help="Incrementally claim free VRAM in 1 GiB chunks until held+free reaches this GiB target.")
     parser.add_argument("--preflight-only", action="store_true")
     asyncio.run(run(parser.parse_args()))
