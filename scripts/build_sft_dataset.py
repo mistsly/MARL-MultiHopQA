@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if __package__ in (None, ""):
     sys.path.insert(0, str(ROOT))
 
-from envs.harness import IM_END, IM_START, ChatML, redact_question
+from envs.harness import EOS_TOKEN, IM_END, IM_START, ChatML, redact_question
 from envs.protocol import ProtocolError, SYSTEM_PROMPTS, delegation_budget, has_reason_block, parse_action, search_budget
 from scripts.collect_sft_raw import DEFAULT_CONFIG, INSUFFICIENT, write_summary
 from scripts.prepare_data import write_jsonl
@@ -99,9 +99,16 @@ def archived_turns(context, count):
     messages = []
     for frame in frames:
         speaker, sep, text = frame.partition("\n")
-        if not sep or not text.endswith(IM_END + "\n") or IM_END in text[:-len(IM_END + "\n")]:
+        if not sep:
             raise ValueError("Malformed archived ChatML frame")
-        messages.append((speaker, text[:-len(IM_END + "\n")]))
+        stops = (EOS_TOKEN, IM_END) if speaker == "assistant" else (IM_END,)
+        matched = next((stop for stop in stops if text.endswith(stop + "\n")), None)
+        if matched is None:
+            raise ValueError("Malformed archived ChatML frame")
+        body = text[:-len(matched + "\n")]
+        if IM_END in body or EOS_TOKEN in body:
+            raise ValueError("Malformed archived ChatML frame")
+        messages.append((speaker, body))
     if messages[0][0] != "system" or [r for r, _ in messages[1:]] != ["user", "assistant"] * ((len(messages) - 1) // 2):
         raise ValueError("Archived messages must alternate after a system message")
     return messages[-2 * count:]
@@ -135,8 +142,8 @@ def rebuild(chat, row, turns, *, sub=None):
         if normalize("NFC", prefix) != expected_observation or not match or budget != budget_formatter(int(match[1])):
             raise ValueError("Archived runtime observation or budget disagrees with rollout events")
         raw = turn["raw_content"].rstrip()
-        while raw.endswith(IM_END):
-            raw = raw[:-len(IM_END)].rstrip()
+        while raw.endswith(IM_END) or raw.endswith(EOS_TOKEN):
+            raw = raw[:-len(IM_END if raw.endswith(IM_END) else EOS_TOKEN)].rstrip()
         if normalize("NFC", assistant.rstrip()) != normalize("NFC", raw.replace("<|", "<\u200b|")):
             raise ValueError("Archived assistant message disagrees with recorded generation")
         action = parse_action(role, assistant)
