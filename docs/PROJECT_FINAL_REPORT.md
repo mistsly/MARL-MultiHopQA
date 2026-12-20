@@ -142,6 +142,31 @@
 
 ---
 
+### 版本 D：前沿实验室（Google DeepMind / OpenAI 等）RLHF / Post-Training 岗位专精版
+
+> **撰写原则**：前沿实验室的 Post-Training / RLHF 招聘团队对“套用开源框架跑通流程”无感，最看重三件事：**第一性原理诊断 RL 训练失效的能力、推理/训练数值一致性与评测严谨度、以及用受控消融产出反直觉科学结论（包括有价值的负结果）的能力**。以下提供可直接放进一页英文 CV 的标准版与对应中文版。
+
+#### 英文版（1-Page Technical CV Standard — Google DeepMind / OpenAI / Anthropic Style）
+
+**White-Box Multi-Agent RL Post-Training for Multi-Hop Retrieval QA (`Qwen3-8B-Base`)** | *Lead Researcher & Engineer*
+*PyTorch, vLLM, PEFT (Multi-LoRA), Liger-Kernel, Tantivy BM25 — Single 48GB GPU*
+
+* **Multi-Agent Post-Training Engine & Numerical Parity**: Built an end-to-end single-GPU post-training stack (`Warmup SFT → Online DAPO/Dr.GRPO → Post-RL RFT`) decoupling multi-hop QA into a global Planner and a stateless Retriever under strict POMDP isolation (deterministic 21M-passage Wikipedia BM25, entity-disjoint splits). Engineered chunked exact log-probability/entropy computation (`< 1e-5` vs. full float32), frozen SFT-LoRA KL reference anchoring, and per-step `vLLM`/`PyTorch` log-probability parity gating (mean $|\Delta \log p| \in [0.013, 0.016]$).
+* **Eliminated Negative Length-Bias Unlearning in Agentic RL**: Diagnosed monotonic training-EM decay and entropy inflation to negative length-reward covariance ($\text{Cov}(T, R) < 0$, failed episodes running 22%–100% longer than early-stopping wins), which caused `token-level` loss to apply net-negative gradients on 78% of steps (`mean_loss = +0.0144`). Formulated equal-episode / per-subtask normalization (`episode-level`), reducing bias by >300× (`+0.00004`) and empirically establishing the monotonic progression `token (+0.0144) → turn (+0.0066) → episode (+0.00004)`.
+* **Resolved Dense-Shaping × Dynamic-Sampling Failure & Counterfactual Credit**: Identified that dense local shaping broke DAPO zero-variance filtering (`skip_rate` collapsed `33.5% → 0.8%`) and interacted with `/ std` normalization to amplify lexical noise 30×; resolved via outcome-gated dynamic sampling + Dr.GRPO centering (`skip_rate` restored to `~50%`, role KL ratio `1.08:1`). Added stateless subtask counterfactual attribution (`R3`), raising 200-question `MuSiQue` multi-run mean from `14.0% EM / 22.2% F1` (SFT) to **`16.7% EM / 25.1% F1`** (peak `18.0% / 26.8%`), while pure outcome RL (`R0`) generalized best OOD on `Bamboogle` (**`33.6% EM`** vs. `31.6%` SFT).
+* **Pre-Training Geometry, Mechanism Ablations & Evaluation Rigor**: Traced frozen-`lm_head` LoRA non-termination (`100%` error) to geometric collapse of `<|im_end|>` (L2 norm `0.40`, cosine `1.0000` with unused byte tokens) and fixed via native EOS (`151643`, protocol error `0.00%`, `Pass@8: 3.3% → 50.0%`). Quantified Multi-LoRA specialization (`+6.0 EM` over Shared-LoRA gradient interference), sync vs. alternating schedules, online RL negative contrast vs. positive-only RFT SFT (`16.7%` vs. `14.0%`), and `bf16` continuous-batching greedy variance (`±1.5–2.5%`) in multi-turn tool use.
+
+#### 中文版（对应前沿 Post-Training / RLHF 研究工程岗）
+
+**基于白盒多智能体强化学习（MARL）的多跳检索问答后训练研究（`Qwen3-8B-Base`）** ｜ *独立架构设计与研究研发*
+
+* **白盒后训练引擎与数值一致性保障**：在单卡 48GB GPU 上自研 `Warmup SFT → 在线 MARL（DAPO/Dr.GRPO）→ Post-RL RFT` 全链路后训练栈，以严格 POMDP + 单基座 Multi-LoRA 解耦规划者与无状态检索者（2,100 万段本地确定性 BM25、实体零重叠切分）；实现分块精确对数概率/策略熵计算（与全量 float32 误差 `< 1e-5`）、冻结 SFT-LoRA 精确 KL 锚定，以及步级 `vLLM/PyTorch` 概率一致性门控（$|\Delta \log p| \in [0.013, 0.016]$）。
+* **定位并消除 Agentic RL 中的负长度偏置反向遗忘**：将在线 RL 后期训练 EM 下滑与熵膨胀归因于多跳早停任务特有的负长度-奖励协方差（$\text{Cov}(T,R)<0$，失败轨迹比成功局长 22%–100%），导致 `token-level` 损失在 78% 更新步中产生净负梯度（`mean_loss = +0.0144`）；提出局级等权/子任务平均归一化（`episode-level`），将系统性偏置降低 300 倍以上（`+0.00004`），并给出 `token (+0.0144) → turn (+0.0066) → episode (+0.00004)` 的三级实证曲线。
+* **解决稠密塑造与动态采样耦合失效及反事实归因**：发现稠密局部塑造令全错组绕过 DAPO 动态采样（跳过率从 `33.5%` 跌至 `0.8%`）并被 `/ std` 放大 30 倍触发 Searcher 熵爆；通过终局结果门控 + Dr.GRPO 中心化彻底治愈（跳过率恢复至 `~50%`，双角色 KL 比 `1.08:1`）。引入无状态子任务反事实归因（`R3`），在全量 200 题 `MuSiQue` 多轮独立均测中相对 SFT 基线提升 **`+2.7 EM / +2.9 F1`**（`14.0%/22.2% → 16.7%/25.1%`，峰值 `18.0%/26.8%`），同时揭示了纯结果奖 `R0` 在 `Bamboogle` OOD 上更优（`33.6%` vs `31.6%`）的域内专精与域外泛化权衡。
+* **词表几何对齐、受控机制消融与评测方法论**：定位冻结 `lm_head` 下 LoRA 无法止停源于纯预训练基座 `<|im_end|>` 行向量几何坍缩（范数 `0.40`，与未用字节词余弦 `1.0000`），切换原生 EOS（`151643`）将协议错误率从 `100%` 降至 `0.00%`（`Pass@8` 由 `3.3%` 升至 `50.0%`）；完成 Multi-LoRA 对比共享 LoRA（`+6.0 EM` 抑制梯度冲突）、同步/交替更新、在线 RL 对比纯正样本 RFT SFT（`16.7%` vs `14.0%`）等消融，并量化了多跳工具调用在 `vLLM bf16` 连续合批下的贪心评测波动（`±1.5–2.5%`）。
+
+---
+
 ### 简历数字防拷打自查提示（面试准备要点）
 
 1. **坦诚区分“单次峰值”与“多轮均测”**：简历里优先报 **多轮均测（`14.0% → 16.7% EM`）** 并可附注单次峰值 `18.0%`，若面试官追问为什么报多轮均测，直接引出你发现的 **vLLM `bf16` 连续合批多跳蝴蝶方差**——这会极大拉高面试官对你工程严谨度与科研素养的评价。
